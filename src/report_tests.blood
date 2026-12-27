@@ -1,0 +1,83 @@
+namespace hibp.report
+
+test "report grouping, filtering, and HTML stripping" {
+    let d = hibp.store.Data.new()
+    d.add_person("Alice", ["alice@example.com", "alice@work.com"])?
+    d.add_person("Bob", ["bob@example.com"])?
+
+    let now = std.time.parse_rfc3339("2026-02-01T10:00:00Z")?
+
+    let (_, id1) = d.upsert_finding(hibp.store.Finding {
+        email: "alice@example.com",
+        kind: .Breach,
+        external_id: "Adobe",
+        breach: .Some(hibp.store.BreachDetails {
+            name: "Adobe",
+            title: "Adobe",
+            breach_date: "2013-10-04",
+            pwn_count: 152445165,
+            is_verified: true,
+            description: r#"In October 2013, <a href="https://example.com">Adobe</a> suffered a breach &amp; leaked data."#,
+            data_classes: ["Email addresses", "Passwords"],
+        }),
+    }, now)
+    let (_, _) = d.upsert_finding(hibp.store.Finding {
+        email: "alice@work.com",
+        kind: .Breach,
+        external_id: "SpamList1",
+        breach: .Some(hibp.store.BreachDetails {
+            name: "SpamList1",
+            title: "Spam List One",
+            breach_date: "2022-01-01",
+            is_verified: false,
+            is_spam_list: true,
+            is_retired: true,
+        }),
+    }, now)
+    let (_, id_ack) = d.upsert_finding(hibp.store.Finding {
+        email: "bob@example.com",
+        kind: .StealerLog,
+        external_id: "netflix.com",
+        stealer_log: .Some(hibp.store.StealerLogDetails { domain: "netflix.com" }),
+    }, now)
+    let (_, _) = d.acknowledge(id_ack, "Done", now)?
+
+    // Default report: includes unverified/spam/retired, excludes acknowledged.
+    let new_ids = Set.new<str>()
+    let _ = new_ids.insert(id1.clone())
+    let rep = build(d, Filter {}, new_ids, [], now)
+    assert rep.total_findings == 2
+    assert rep.people_with_findings == 1
+    assert rep.total_new == 1
+
+    let out = render(rep, RenderOptions { format: "text", details: true })
+    assert out.contains("=== Alice ===")
+    assert out.contains("alice@example.com")
+    assert out.contains("alice@work.com")
+    assert out.contains("[NEW]")
+    assert out.contains("[UNVERIFIED]")
+    assert out.contains("[SPAM LIST]")
+    assert out.contains("[RETIRED]")
+    assert out.contains("152,445,165")
+    assert out.contains("Adobe suffered a breach & leaked data.")
+    assert out.contains("No findings for: Bob")
+
+    // Filtering out spam excludes SpamList1
+    let filtered = build(d, Filter { exclude_spam: true }, Set.new(), [], now)
+    assert filtered.total_findings == 1
+
+    // Quiet mode produces no output when 0 findings
+    let bob_only = build(d, Filter { person: "Bob" }, Set.new(), [], now)
+    let quiet_out = render(bob_only, RenderOptions { format: "text", quiet: true })
+    assert quiet_out.is_empty()
+}
+
+test "format_int_with_commas and strip_html" {
+    assert format_int_with_commas(0) == "0"
+    assert format_int_with_commas(999) == "999"
+    assert format_int_with_commas(1000) == "1,000"
+    assert format_int_with_commas(152445165) == "152,445,165"
+    assert format_int_with_commas(-1234567) == "-1,234,567"
+
+    assert strip_html("<p>Hello<br/>world &amp; &quot;friends&quot;</p>") == "Hello world & \"friends\""
+}

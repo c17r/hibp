@@ -1,30 +1,46 @@
 # hibp
 
-A cross-platform CLI (macOS, Windows, Linux) for querying the [Have I Been Pwned](https://haveibeenpwned.com/) v3 API across multiple people and email addresses, keeping a shared-drive-safe record of findings so unacknowledged items continue to appear in reports until you acknowledge them.
+A cross-platform CLI written in [Blood](https://github.com/anomalyco/blood) for querying the [Have I Been Pwned](https://haveibeenpwned.com/) v3 API across multiple people and email addresses, keeping a shared-drive-safe record of findings so unacknowledged items continue to appear in reports until you acknowledge them.
+
+> [!NOTE]
+> Blood's cryptography and TLS (`pkg/http`, `pkg/tls`, `std.crypto`) are currently pre-alpha and unaudited.
 
 ## Features
 
-- **Cross-platform single binary** — zero runtime dependencies on macOS, Linux, and Windows.
+- **Native single binary** — compiled with Blood, zero runtime dependencies.
 - **Multiple people & emails** — track any number of people, each with multiple email addresses.
 - **Full HIBP v3 coverage** — checks breaches (including unverified, spam lists, retired, sensitive, malware, and stealer-log breaches), pastes, and stealer logs (when supported by your subscription & verified domains).
 - **Auto-tuned rate limiting** — reads your subscription's RPM limit from `/subscription/status` and handles HTTP `429 Retry-After` automatically.
 - **Persistent acknowledgments** — findings stay in the report until acknowledged per item (by short ID, interactively, or by filter), with optional notes and `unack` support.
-- **Shared-drive safe storage** — single deterministic, human-readable JSON file written atomically (no SQLite lock/WAL issues on cloud or network drives).
+- **Shared-drive safe storage** — single deterministic, human-readable JSON file written atomically with fsync + rename (no SQLite lock/WAL issues on cloud or network drives).
 - **Cron-friendly** — `-q`/`--quiet` (no output unless there are unacknowledged findings), `--fail-on-findings` (exit code `2`), and `--format json`.
+- **Typed effects & deterministic tests** — filesystem, environment, clock, stdio, signals, and HTTP are injected via Blood services, allowing full end-to-end tests in memory without network or disk I/O.
 
 ## Build
 
-Requires Go 1.21+.
+Requires [Blood](https://github.com/anomalyco/blood) (Clang 16+ for native builds).
 
 ```sh
-# Build for your current OS/arch
+# Build an optimized native binary
 make build
 
-# Build for macOS, Linux, and Windows (arm64 + amd64) into ./dist/
-make dist
+# Typecheck & ownership check
+make check
 
-# Run tests
+# Run soundness, style, and dead-code lints
+make lint
+
+# Run all unit and end-to-end tests
 make test
+```
+
+Or run Blood directly:
+
+```sh
+blood check
+blood lint
+blood test
+blood build hibp.main --release -o hibp
 ```
 
 ## Quick Start

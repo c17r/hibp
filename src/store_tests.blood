@@ -1,0 +1,108 @@
+namespace hibp.store
+
+test "people and email management" {
+    let d = Data.new()
+
+    d.add_person("Alice", ["Alice@Example.com", "alice@work.com", "alice@example.com"])?
+
+    let dup_failed = try {
+        d.add_person("alice", [])?
+        false
+    } catch {
+        StoreError { .. } => true
+    }
+    assert dup_failed
+
+    let invalid_failed = try {
+        d.add_person("Bob", ["invalid-email"])?
+        false
+    } catch {
+        StoreError { .. } => true
+    }
+    assert invalid_failed
+
+    d.add_person("Bob", [])?
+
+    let added = d.add_emails("bob", ["bob@example.com", "BOB@example.com"])?
+    assert added.len() == 1
+    assert added[0] == "bob@example.com"
+
+    let all = d.all_tracked_emails()
+    assert all.len() == 3
+
+    d.rename_person("bob", "Robert")?
+    let robert_idx = d.find_person_index("Robert")
+    assert robert_idx is .Some(idx) && d.people[idx].name == "Robert"
+
+    let removed = d.remove_emails("Alice", false, ["alice@work.com"])?
+    assert removed.len() == 1
+    assert removed[0] == "alice@work.com"
+}
+
+test "finding lifecycle and persistence" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/shared/hibp-data.json"
+
+        let d = Data.new()
+        d.add_person("Alice", ["alice@example.com"])?
+
+        let t1 = std.time.parse_rfc3339("2026-01-10T12:00:00Z")?
+        let (is_new, id) = d.upsert_finding(Finding {
+            email: "alice@example.com",
+            kind: .Breach,
+            external_id: "Adobe",
+            breach: .Some(BreachDetails {
+                name: "Adobe",
+                title: "Adobe",
+                breach_date: "2013-10-04",
+                is_verified: true,
+                data_classes: ["Email addresses", "Passwords"],
+            }),
+        }, t1)
+        assert is_new
+        assert id.len() == 8
+
+        // Acknowledge via 4-char prefix
+        let t2 = std.time.parse_rfc3339("2026-01-10T14:00:00Z")?
+        let prefix = id[0..4].clone()
+        let (f, changed) = d.acknowledge(prefix, "Rotated password", t2)?
+        assert changed
+        assert f.is_acknowledged()
+        assert f.ack_note == "Rotated password"
+
+        // Re-upserting must preserve first_seen_at, acknowledged_at, and ack_note while updating metadata.
+        let t3 = std.time.parse_rfc3339("2026-01-11T14:00:00Z")?
+        let (is_new2, id2) = d.upsert_finding(Finding {
+            email: "alice@example.com",
+            kind: .Breach,
+            external_id: "Adobe",
+            breach: .Some(BreachDetails {
+                name: "Adobe",
+                title: "Adobe Updated",
+                breach_date: "2013-10-04",
+                is_verified: true,
+                pwn_count: 152445165,
+                data_classes: ["Email addresses", "Passwords", "Usernames"],
+            }),
+        }, t3)
+        assert !is_new2
+        assert id2 == id
+
+        d.save(path)?
+
+        let reloaded = load(path)?
+        assert reloaded.findings.len() == 1
+        let rf = reloaded.findings[0].clone()
+        assert rf.is_acknowledged()
+        assert rf.ack_note == "Rotated password"
+        assert rf.first_seen_at == "2026-01-10T12:00:00Z"
+        assert rf.last_seen_at == "2026-01-11T14:00:00Z"
+        assert rf.breach is .Some(b) && b.title == "Adobe Updated" && b.pwn_count == 152445165
+
+        // Unacknowledge
+        let (uf, unacked) = reloaded.unacknowledge(id)?
+        assert unacked
+        assert !uf.is_acknowledged()
+        assert uf.ack_note == ""
+    }
+}

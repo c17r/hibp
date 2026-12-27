@@ -1,0 +1,547 @@
+namespace hibp.cli
+
+priv fn cmd_person(_a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    if args.len == 0 {
+        print_command_help("person")
+        return EXIT_OK
+    }
+    let sub = std.text.lower(args[0])
+    let sub_args = slice_tail(args, 1)
+
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+
+    match sub {
+        "add" => {
+            if sub_args.is_empty() {
+                write_err("Usage: hibp person add <name> [email...]\n")
+                return EXIT_ERROR
+            }
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let name = sub_args[0].clone()
+            let emails = slice_tail(sub_args.view_of(), 1)
+            try {
+                data.add_person(name, emails.view_of())?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                data.save(data_path)?
+            } catch {
+                e => {
+                    write_err("Error saving data: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if !emails.is_empty() {
+                write_out("Added person \"$name\" with ${emails.len()} email(s).\n")
+            } else {
+                write_out("Added person \"$name\".\n")
+            }
+            EXIT_OK
+        }
+        "remove" | "rm" | "delete" => {
+            let parsed = try {
+                parse_flags_permissive([FlagDef { name: "purge", kind: .Bool }], sub_args.view_of())?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if parsed.pos.len() != 1 {
+                write_err("Usage: hibp person remove <name> [--purge]\n")
+                return EXIT_ERROR
+            }
+            let purge = flag_bool(parsed, "purge", false)
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let target = parsed.pos[0].clone()
+            try {
+                data.remove_person(target, purge)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                data.save(data_path)?
+            } catch {
+                e => {
+                    write_err("Error saving data: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            write_out("Removed person \"$target\".\n")
+            EXIT_OK
+        }
+        "rename" => {
+            if sub_args.len() != 2 {
+                write_err("Usage: hibp person rename <old-name> <new-name>\n")
+                return EXIT_ERROR
+            }
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                data.rename_person(sub_args[0], sub_args[1])?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                data.save(data_path)?
+            } catch {
+                e => {
+                    write_err("Error saving data: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            write_out("Renamed \"${sub_args[0]}\" to \"${sub_args[1]}\".\n")
+            EXIT_OK
+        }
+        "list" | "ls" => {
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if data.people.is_empty() {
+                write_out("No people tracked yet.\n")
+                return EXIT_OK
+            }
+            let rows: Vec<Vec<str>> = [["PERSON", "EMAILS"]]
+            for p in data.people {
+                let emails = if p.emails.is_empty() {
+                    "(none)"
+                } else {
+                    std.text.join(p.emails, ", ")
+                }
+                rows.push([p.name.clone(), move emails])
+            }
+            write_out(format_table(rows.view_of()))
+            EXIT_OK
+        }
+        _ => {
+            write_err("Unknown person subcommand \"$sub\".\n")
+            print_command_help("person")
+            EXIT_ERROR
+        }
+    }
+}
+
+priv fn cmd_email(_a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    if args.len == 0 {
+        print_command_help("email")
+        return EXIT_OK
+    }
+    let sub = std.text.lower(args[0])
+    let sub_args = slice_tail(args, 1)
+
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+
+    match sub {
+        "add" => {
+            if sub_args.len() < 2 {
+                write_err("Usage: hibp email add <person> <email...>\n")
+                return EXIT_ERROR
+            }
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let person = sub_args[0].clone()
+            let emails = slice_tail(sub_args.view_of(), 1)
+            let added = try {
+                data.add_emails(person, emails.view_of())?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                data.save(data_path)?
+            } catch {
+                e => {
+                    write_err("Error saving data: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if added.is_empty() {
+                write_out("All specified email(s) are already tracked for \"$person\".\n")
+            } else {
+                let joined = std.text.join(added, ", ")
+                write_out("Added ${added.len()} email(s) to \"$person\": $joined\n")
+            }
+            EXIT_OK
+        }
+        "remove" | "rm" | "delete" => {
+            let parsed = try {
+                parse_flags_permissive([FlagDef { name: "purge", kind: .Bool }], sub_args.view_of())?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if parsed.pos.len() < 2 {
+                write_err("Usage: hibp email remove <person> <email...> [--purge]\n")
+                return EXIT_ERROR
+            }
+            let purge = flag_bool(parsed, "purge", false)
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let person = parsed.pos[0].clone()
+            let emails = slice_tail(parsed.pos.view_of(), 1)
+            let removed = try {
+                data.remove_emails(person, purge, emails.view_of())?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                data.save(data_path)?
+            } catch {
+                e => {
+                    write_err("Error saving data: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if removed.is_empty() {
+                write_out("None of those email(s) were found for \"$person\".\n")
+            } else {
+                let joined = std.text.join(removed, ", ")
+                write_out("Removed ${removed.len()} email(s) from \"$person\": $joined\n")
+            }
+            EXIT_OK
+        }
+        "list" | "ls" => {
+            let data = try {
+                hibp.store.load(data_path)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let filter_person = ""
+            if !sub_args.is_empty() {
+                filter_person = sub_args[0].clone()
+                if data.find_person_index(filter_person).is_none() {
+                    write_err("Error: person \"$filter_person\" not found\n")
+                    return EXIT_ERROR
+                }
+            }
+            let rows: Vec<Vec<str>> = [["PERSON", "EMAIL", "LAST CHECKED"]]
+            let count: u64 = 0
+            for p in data.people {
+                if !filter_person.is_empty() && !std.text.eq_ignore_ascii_case(p.name, filter_person) {
+                    continue
+                }
+                for em in p.emails {
+                    let last_checked = "never"
+                    if data.emails.get_cloned(em) is .Some(meta) {
+                        if meta.last_checked_at is .Some(ts) {
+                            if !ts.is_empty() {
+                                last_checked = format_local_datetime(ts)
+                            }
+                        }
+                    }
+                    rows.push([p.name.clone(), em.clone(), move last_checked])
+                    count += 1
+                }
+            }
+            if count == 0 {
+                write_out("No email addresses tracked.\n")
+                return EXIT_OK
+            }
+            write_out(format_table(rows.view_of()))
+            EXIT_OK
+        }
+        _ => {
+            write_err("Unknown email subcommand \"$sub\".\n")
+            print_command_help("email")
+            EXIT_ERROR
+        }
+    }
+}
+
+priv fn cmd_config(_a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    if args.len == 0 {
+        print_command_help("config")
+        return EXIT_OK
+    }
+    let sub = std.text.lower(args[0])
+    let sub_args = slice_tail(args, 1)
+
+    let (cfg, cfg_path) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    match sub {
+        "show" => {
+            let parsed = try {
+                parse_flags_permissive([FlagDef { name: "reveal", kind: .Bool }], sub_args.view_of())?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let reveal = flag_bool(parsed, "reveal", false)
+            let (api_key, key_src) = cfg.resolve_api_key(global.api_key)
+            let (data_path, data_src) = cfg.resolve_data_file(global.data_file)
+
+            let displayed_key = if reveal && !api_key.is_empty() {
+                api_key.clone()
+            } else {
+                hibp.config.mask_secret(api_key)
+            }
+
+            let rows: Vec<Vec<str>> = [
+                ["Config file:", cfg_path],
+                ["Data file:", data_path, "($data_src)"],
+                ["API key:", displayed_key, "($key_src)"],
+                ["API base URL:", cfg.resolve_api_base_url()],
+                ["Exclude unverified:", "${cfg.exclude_unverified}"],
+                ["Exclude spam lists:", "${cfg.exclude_spam}"],
+                ["Exclude retired:", "${cfg.exclude_retired}"],
+                ["Exclude pastes:", "${cfg.exclude_pastes}"],
+                ["Exclude stealer logs:", "${cfg.exclude_stealer_logs}"],
+            ]
+            write_out(format_table(rows.view_of()))
+            EXIT_OK
+        }
+        "set" => {
+            if sub_args.len() != 2 {
+                write_err("Usage: hibp config set <key> <value>\n")
+                return EXIT_ERROR
+            }
+            let key = sub_args[0].clone()
+            let val = sub_args[1].clone()
+            try {
+                cfg.set_key(key, val)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                cfg.save(cfg_path)?
+            } catch {
+                e => {
+                    write_err("Error saving config: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            let norm_key = std.text.lower(key.trim())
+            let display_val = match norm_key {
+                "api-key" | "api_key" => hibp.config.mask_secret(val.trim())
+                "data-file" | "data_file" => hibp.config.expand_path(val.trim())
+                _ => val.trim()
+            }
+            write_out("Config file: $cfg_path\nSet $key = $display_val\n")
+            EXIT_OK
+        }
+        "unset" => {
+            if sub_args.len() != 1 {
+                write_err("Usage: hibp config unset <key>\n")
+                return EXIT_ERROR
+            }
+            let key = sub_args[0].clone()
+            try {
+                cfg.unset_key(key)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            try {
+                cfg.save(cfg_path)?
+            } catch {
+                e => {
+                    write_err("Error saving config: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            write_out("Config file: $cfg_path\nUnset $key\n")
+            EXIT_OK
+        }
+        _ => {
+            write_err("Unknown config subcommand \"$sub\".\n")
+            print_command_help("config")
+            EXIT_ERROR
+        }
+    }
+}
+
+priv fn cmd_status(a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client }
+{
+    let parsed = try {
+        parse_flags_permissive([FlagDef { name: "subscription", kind: .Bool }], args)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    let sub_check = flag_bool(parsed, "subscription", false)
+
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+    let data = try {
+        hibp.store.load(data_path)?
+    } catch {
+        e => {
+            write_err("Error loading data: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let unack_breaches: u64 = 0
+    let unack_pastes: u64 = 0
+    let unack_stealer: u64 = 0
+    let ack_total: u64 = 0
+    for f in data.findings {
+        if f.is_acknowledged() {
+            ack_total += 1
+            continue
+        }
+        match f.kind {
+            .Breach => unack_breaches += 1
+            .Paste => unack_pastes += 1
+            .StealerLog => unack_stealer += 1
+        }
+    }
+
+    let unack_total = unack_breaches + unack_pastes + unack_stealer
+    let rows: Vec<Vec<str>> = [
+        ["Data file:", data_path],
+        ["People:", "${data.people.len()}"],
+        ["Tracked emails:", "${data.all_tracked_emails().len()}"],
+        ["Unacknowledged:", "$unack_total ($unack_breaches breach, $unack_pastes paste, $unack_stealer stealer log)"],
+        ["Acknowledged:", "$ack_total"],
+    ]
+    write_out(format_table(rows.view_of()))
+
+    if sub_check {
+        let (api_key, _) = cfg.resolve_api_key(global.api_key)
+        if api_key.is_empty() {
+            write_err("\nError: no HIBP API key configured. Set HIBP_API_KEY or run 'hibp config set api-key <key>'.\n")
+            return EXIT_ERROR
+        }
+        let client = new_hibp_client(a, api_key, cfg.resolve_api_base_url())
+        let st = provide { hibp.api.RateWaitObserver.Quiet } {
+            try {
+                client.subscription_status()?
+            } catch {
+                e => {
+                    write_err("\nError querying subscription status: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+        }
+        write_out("\n")
+        let sub_rows: Vec<Vec<str>> = [
+            ["Subscription:", st.subscription_name],
+        ]
+        if !st.description.is_empty() {
+            sub_rows.push(["Description:", st.description])
+        }
+        if !st.subscribed_until.is_empty() {
+            sub_rows.push(["Valid until:", st.subscribed_until])
+        }
+        sub_rows.push(["Rate limit:", "${st.rpm} RPM"])
+        sub_rows.push(["Stealer logs:", "${st.includes_stealer_logs}"])
+        write_out(format_table(sub_rows.view_of()))
+    }
+
+    EXIT_OK
+}
+
+priv fn slice_tail(xs: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if start >= xs.len {
+        return out
+    }
+    for i in start..xs.len {
+        out.push(xs[i].clone())
+    }
+    out
+}

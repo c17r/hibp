@@ -1,0 +1,644 @@
+namespace hibp.report
+
+@derive(std.Eq, std.Show)
+pub struct Filter {
+    pub person: str = "",
+    pub email: str = "",
+    pub include_acknowledged: bool = false,
+    pub only_acknowledged: bool = false,
+    pub exclude_unverified: bool = false,
+    pub exclude_spam: bool = false,
+    pub exclude_retired: bool = false,
+    pub exclude_pastes: bool = false,
+    pub exclude_stealer_logs: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RenderOptions {
+    pub format: str = "text",
+    pub color: bool = false,
+    pub details: bool = false,
+    pub compact: bool = false,
+    pub quiet: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EmailCheckError {
+    pub email: str,
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Report {
+    pub generated_at: str = "",
+    pub people: Vec<PersonReport> = [],
+    pub total_findings: u64 = 0,
+    pub total_new: u64 = 0,
+    pub people_with_findings: u64 = 0,
+    pub total_people: u64 = 0,
+    pub total_emails: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub check_errors: Vec<EmailCheckError> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PersonReport {
+    pub name: str,
+    pub emails: Vec<EmailReport> = [],
+    pub finding_count: u64 = 0,
+    pub new_count: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EmailReport {
+    pub email: str,
+    pub findings: Vec<FindingItem> = [],
+    @std.Json(omit_empty: true)
+    pub last_checked_at: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub last_error: str = "",
+    @std.Json(omit_empty: true)
+    pub stealer_log_note: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FindingItem {
+    pub finding: hibp.store.Finding,
+    pub is_new: bool = false,
+}
+
+pub fn matches_filter(f: hibp.store.Finding, filter: Filter) -> bool {
+    if filter.only_acknowledged {
+        if !f.is_acknowledged() {
+            return false
+        }
+    } else if !filter.include_acknowledged {
+        if f.is_acknowledged() {
+            return false
+        }
+    }
+
+    if !filter.email.is_empty() && !std.text.eq_ignore_ascii_case(f.email, filter.email.trim()) {
+        return false
+    }
+
+    match f.kind {
+        .Breach => {
+            if f.breach is .Some(b) {
+                if filter.exclude_unverified && !b.is_verified {
+                    return false
+                }
+                if filter.exclude_spam && b.is_spam_list {
+                    return false
+                }
+                if filter.exclude_retired && b.is_retired {
+                    return false
+                }
+            }
+        }
+        .Paste => {
+            if filter.exclude_pastes {
+                return false
+            }
+        }
+        .StealerLog => {
+            if filter.exclude_stealer_logs {
+                return false
+            }
+        }
+    }
+
+    true
+}
+
+pub fn build(
+    data: hibp.store.Data,
+    filter: Filter,
+    new_ids: Set<str>,
+    check_errors: [EmailCheckError],
+    now: std.time.Timestamp,
+) -> Report {
+    let by_email = Map.new<str, Vec<FindingItem>>()
+    for f in data.findings {
+        if !matches_filter(f, filter) {
+            continue
+        }
+        let item = FindingItem {
+            finding: f.clone(),
+            is_new: new_ids.contains(f.id),
+        }
+        let list = by_email.get_cloned(f.email) ?? []
+        list.push(move item)
+        by_email.insert(f.email.clone(), move list)
+    }
+
+    // Sort each email's findings: breaches (newest first), then pastes (newest first),
+    // then stealer logs (alphabetical).
+    let email_keys: Vec<str> = []
+    for k in by_email.keys_view() {
+        email_keys.push(k.clone())
+    }
+    for em in email_keys {
+        if by_email.get_cloned(em) is .Some(items) {
+            items.sort_by { (ia: FindingItem, ib: FindingItem) -> Ordering =>
+                let ra = kind_rank(ia.finding.kind)
+                let rb = kind_rank(ib.finding.kind)
+                if ra < rb { return .Less }
+                if ra > rb { return .Greater }
+                let da = finding_sort_date(ia.finding)
+                let db = finding_sort_date(ib.finding)
+                let dc = std.text.cmp(db, da) // newest first
+                if dc != .Equal { return dc }
+                std.text.cmp(
+                    std.text.lower(ia.finding.display_name()),
+                    std.text.lower(ib.finding.display_name()),
+                )
+            }
+            by_email.insert(em.clone(), move items)
+        }
+    }
+
+    let errs_copy: Vec<EmailCheckError> = []
+    for e in check_errors {
+        errs_copy.push(e.clone())
+    }
+
+    let rep = Report {
+        generated_at: std.time.format_rfc3339(now),
+        people: [],
+        check_errors: move errs_copy,
+    }
+
+    let unique_emails = Set.new<str>()
+    let unique_finding_ids = Set.new<str>()
+    let unique_new_ids = Set.new<str>()
+
+    let person_needle = std.text.lower(filter.person.trim())
+    let email_needle = hibp.store.normalize_email(filter.email)
+
+    for p in data.people {
+        if !person_needle.is_empty() && std.text.lower(p.name) != person_needle {
+            continue
+        }
+
+        let pr = PersonReport {
+            name: p.name.clone(),
+            emails: [],
+        }
+
+        for em in p.emails {
+            if !email_needle.is_empty() && em != email_needle {
+                continue
+            }
+            let _ = unique_emails.insert(em.clone())
+            let items = by_email.get_cloned(em) ?? []
+            let er = EmailReport {
+                email: em.clone(),
+                findings: [],
+            }
+            if data.emails.get_cloned(em) is .Some(meta) {
+                er.last_checked_at = meta.last_checked_at
+                er.last_error = meta.last_error
+                er.stealer_log_note = meta.stealer_log_note
+            }
+            for it in items {
+                pr.finding_count += 1
+                let _ = unique_finding_ids.insert(it.finding.id.clone())
+                if it.is_new {
+                    pr.new_count += 1
+                    let _ = unique_new_ids.insert(it.finding.id.clone())
+                }
+            }
+            er.findings = move items
+            pr.emails.push(move er)
+        }
+
+        if pr.finding_count > 0 {
+            rep.people_with_findings += 1
+        }
+        rep.people.push(move pr)
+    }
+
+    rep.total_people = rep.people.len()
+    rep.total_emails = unique_emails.len()
+    rep.total_findings = unique_finding_ids.len()
+    rep.total_new = unique_new_ids.len()
+    rep
+}
+
+pub fn render(rep: Report, opts: RenderOptions) -> str {
+    if std.text.eq_ignore_ascii_case(opts.format, "json") {
+        if opts.quiet && rep.total_findings == 0 && rep.check_errors.is_empty() {
+            return ""
+        }
+        let out = std.bytes.Bytes.new()
+        std.json.encode_pretty_into<Report>(rep, std.json.PrettyOptions { indent: 2 }, mut out)
+        out.push_byte('\n')
+        return out.to_str() ?? ""
+    }
+
+    if opts.quiet && rep.total_findings == 0 && rep.check_errors.is_empty() {
+        return ""
+    }
+
+    let c = Styler { enabled: opts.color }
+    let out = std.text.Builder.new()
+
+    if rep.total_people == 0 {
+        out.push_line("No people tracked yet. Add one with: hibp person add \"Alice\" alice@example.com")
+        return out.finish()
+    }
+
+    if rep.total_findings == 0 {
+        out.push_line(
+            "${c.green("No unacknowledged findings")} (${rep.total_people} person(s), ${rep.total_emails} email(s))."
+        )
+        render_errors(mut out, rep.check_errors.view_of(), c)
+        return out.finish()
+    }
+
+    let clean_people: Vec<str> = []
+    let first_section = true
+    for p in rep.people {
+        if p.finding_count == 0 {
+            clean_people.push(p.name.clone())
+            continue
+        }
+        if !first_section {
+            out.push_str("\n")
+        }
+        first_section = false
+
+        let header_suffix = "(${p.finding_count} item(s)"
+        if p.new_count > 0 {
+            header_suffix.push(", ${p.new_count} new")
+        }
+        header_suffix.push(")")
+        out.push_line("${c.bold("=== ${p.name} ===")} ${c.yellow(header_suffix)}")
+
+        for em in p.emails {
+            if em.findings.is_empty() {
+                continue
+            }
+            out.push_line("  ${c.cyan(em.email)}")
+            for item in em.findings {
+                render_finding(mut out, item, opts, c)
+            }
+        }
+    }
+
+    if !clean_people.is_empty() {
+        let joined = std.text.join(clean_people, ", ")
+        out.push_line("\n${c.dim("No findings for:")} $joined")
+    }
+
+    render_errors(mut out, rep.check_errors.view_of(), c)
+
+    out.push_str("\n")
+    let summary = "Summary: ${rep.total_findings} finding(s) across ${rep.people_with_findings} of ${rep.total_people} person(s)"
+    if rep.total_new > 0 {
+        summary.push(" (${rep.total_new} new in this check)")
+    }
+    summary.push(".")
+    out.push_line(c.bold(summary))
+    out.push_line(c.dim("Acknowledge items with: hibp ack <id> [id...]  (or run 'hibp ack' interactively)"))
+    out.finish()
+}
+
+priv fn render_errors(mut out: std.text.Builder, errs: [EmailCheckError], c: Styler) {
+    if errs.len == 0 {
+        return
+    }
+    out.push_str("\n")
+    out.push_line(c.red("Errors during check:"))
+    for e in errs {
+        out.push_line("  - ${e.email}: ${e.error}")
+    }
+}
+
+priv fn render_finding(mut out: std.text.Builder, item: FindingItem, opts: RenderOptions, c: Styler) {
+    let f = item.finding.clone()
+    let kind_label = kind_badge(f.kind, c)
+
+    let tags: Vec<str> = []
+    if item.is_new {
+        tags.push(c.red("[NEW]"))
+    }
+    if f.acknowledged_at is .Some(ack_ts) {
+        if !ack_ts.trim().is_empty() {
+            let ack_date = date_prefix_10(ack_ts)
+            tags.push(c.green("[ACK $ack_date]"))
+        }
+    }
+    if f.kind == .Breach {
+        if f.breach is .Some(b) {
+            for t in breach_tags(b) {
+                tags.push(c.yellow("[$t]"))
+            }
+        }
+    }
+    let tag_str = if !tags.is_empty() {
+        " ${std.text.join(tags, " ")}"
+    } else {
+        ""
+    }
+
+    let raw_date = finding_display_date(f)
+    let date_str = if !raw_date.is_empty() { " ($raw_date)" } else { "" }
+
+    if opts.compact {
+        out.push_line("    [${c.dim(f.id)}] $kind_label ${f.display_name()}$date_str$tag_str")
+        return
+    }
+
+    out.push_line("    [${c.dim(f.id)}] $kind_label  ${c.bold(f.display_name())}$date_str$tag_str")
+
+    match f.kind {
+        .Breach => {
+            if f.breach is .Some(b) {
+                if !b.data_classes.is_empty() {
+                    let classes = std.text.join(b.data_classes, ", ")
+                    out.push_line("               Data: $classes")
+                }
+                let meta_parts: Vec<str> = []
+                if !b.domain.is_empty() {
+                    meta_parts.push("Domain: ${b.domain}")
+                }
+                if b.pwn_count > 0 {
+                    meta_parts.push("Accounts: ${format_int_with_commas(b.pwn_count)}")
+                }
+                if !meta_parts.is_empty() {
+                    let joined = std.text.join(meta_parts, " | ")
+                    out.push_line("               ${c.dim(joined)}")
+                }
+                if opts.details && !b.description.is_empty() {
+                    let desc = strip_html(b.description)
+                    for line in wrap_text(desc, 84) {
+                        out.push_line("               $line")
+                    }
+                }
+            }
+        }
+        .Paste => {
+            if f.paste is .Some(p) {
+                let meta_parts: Vec<str> = []
+                if !p.title.is_empty() {
+                    meta_parts.push("Title: ${p.title}")
+                }
+                if p.email_count > 0 {
+                    meta_parts.push("Emails in paste: ${format_int_with_commas(p.email_count)}")
+                }
+                if !meta_parts.is_empty() {
+                    let joined = std.text.join(meta_parts, " | ")
+                    out.push_line("               ${c.dim(joined)}")
+                }
+            }
+        }
+        .StealerLog => {
+            if f.stealer_log is .Some(s) {
+                out.push_line("               ${c.dim("Email found in infostealer log for website domain ${s.domain}")}")
+            }
+        }
+    }
+
+    if !f.ack_note.is_empty() {
+        out.push_line("               ${c.dim("Note:")} ${f.ack_note}")
+    }
+}
+
+pub fn breach_tags(b: hibp.store.BreachDetails) -> Vec<str> {
+    let tags: Vec<str> = []
+    if !b.is_verified { tags.push("UNVERIFIED") }
+    if b.is_spam_list { tags.push("SPAM LIST") }
+    if b.is_retired { tags.push("RETIRED") }
+    if b.is_sensitive { tags.push("SENSITIVE") }
+    if b.is_fabricated { tags.push("FABRICATED") }
+    if b.is_malware { tags.push("MALWARE") }
+    if b.is_stealer_log { tags.push("STEALER LOG") }
+    tags
+}
+
+priv fn kind_rank(k: hibp.store.FindingKind) -> u64 {
+    match k {
+        .Breach => 0
+        .Paste => 1
+        .StealerLog => 2
+    }
+}
+
+priv fn kind_badge(k: hibp.store.FindingKind, c: Styler) -> str {
+    match k {
+        .Breach => c.red("BREACH     ")
+        .Paste => c.yellow("PASTE      ")
+        .StealerLog => c.magenta("STEALER LOG")
+    }
+}
+
+priv fn date_prefix_10(s: str) -> str {
+    if s.len() >= 10 {
+        s[0..s.floor_char_boundary(10)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn finding_sort_date(f: hibp.store.Finding) -> str {
+    match f.kind {
+        .Breach => {
+            if f.breach is .Some(b) {
+                if !b.breach_date.is_empty() {
+                    return b.breach_date.clone()
+                }
+                return b.added_date.clone()
+            }
+        }
+        .Paste => {
+            if f.paste is .Some(p) {
+                return p.date.clone()
+            }
+        }
+        .StealerLog => {}
+    }
+    date_prefix_10(f.first_seen_at)
+}
+
+priv fn finding_display_date(f: hibp.store.Finding) -> str {
+    match f.kind {
+        .Breach => {
+            if f.breach is .Some(b) {
+                if !b.breach_date.is_empty() {
+                    return b.breach_date.clone()
+                }
+            }
+        }
+        .Paste => {
+            if f.paste is .Some(p) {
+                if !p.date.is_empty() {
+                    return date_prefix_10(p.date)
+                }
+            }
+        }
+        .StealerLog => {
+            return "first seen ${date_prefix_10(f.first_seen_at)}"
+        }
+    }
+    ""
+}
+
+pub fn strip_html(s: str) -> str {
+    // 1. Replace <br>, <br/>, <br />, </p> with a space and strip all other <...> tags.
+    let raw = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '<' {
+            let j = i + 1
+            while j < b.len && b[j] != '>' {
+                j += 1
+            }
+            if j < b.len {
+                let tag_inner = std.text.lower(s[(i + 1)..j].trim())
+                if tag_inner == "br" || tag_inner == "br/" || tag_inner == "br /" || tag_inner == "/p" {
+                    raw.push_byte(' ')
+                }
+                i = j + 1
+                continue
+            }
+        }
+        raw.push_byte(b[i])
+        i += 1
+    }
+
+    // 2. Decode HTML entities.
+    let text = raw.to_str() ?? ""
+    let decoded = html.decode_entities(text)
+
+    // 3. Collapse runs of whitespace into single spaces and trim.
+    collapse_spaces(decoded)
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let in_space = true // trims leading spaces
+    let pending_space = false
+    for i in 0..b.len {
+        let ch = b[i]
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 11u8 || ch == 12u8 {
+            if !in_space {
+                pending_space = true
+                in_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(ch)
+            in_space = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn wrap_text(s: str, width: u64) -> Vec<str> {
+    let words = split_whitespace(s)
+    if words.is_empty() {
+        return []
+    }
+    let lines: Vec<str> = []
+    let cur = words[0].clone()
+    for i in 1..words.len() {
+        let w = words[i].clone()
+        if cur.len() + 1 + w.len() > width {
+            lines.push(move cur)
+            cur = move w
+        } else {
+            cur.push(" ")
+            cur.push(w)
+        }
+    }
+    lines.push(move cur)
+    lines
+}
+
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        while i < b.len && is_ascii_ws(b[i]) {
+            i += 1
+        }
+        let start = i
+        while i < b.len && !is_ascii_ws(b[i]) {
+            i += 1
+        }
+        if i > start {
+            words.push(s[start..i].clone())
+        }
+    }
+    words
+}
+
+priv fn is_ascii_ws(ch: u8) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 11u8 || ch == 12u8
+}
+
+pub fn format_int_with_commas(n: i64) -> str {
+    let neg = n < 0
+    let digits = ""
+    if neg {
+        let abs_u: u64 = if n == std.i64.MIN {
+            9223372036854775808u64
+        } else {
+            (-n).to_u64()
+        }
+        std.text.push_u64(mut digits, abs_u)
+    } else {
+        std.text.push_u64(mut digits, n.to_u64())
+    }
+    if digits.len() <= 3 {
+        return if neg { "-$digits" } else { digits }
+    }
+    let out = std.text.Builder.new()
+    if neg {
+        out.push_str("-")
+    }
+    let rem = digits.len() % 3
+    if rem > 0 {
+        out.push_str(digits[0..rem])
+        if digits.len() > rem {
+            out.push_str(",")
+        }
+    }
+    let i = rem
+    while i < digits.len() {
+        if i > rem {
+            out.push_str(",")
+        }
+        out.push_str(digits[i..(i + 3)])
+        i += 3
+    }
+    out.finish()
+}
+
+@derive(Copy)
+priv struct Styler {
+    enabled: bool,
+}
+
+priv fn Styler.wrap(s: Styler, code: str, text: str) -> str {
+    if !s.enabled {
+        return text.clone()
+    }
+    "\x1b[${code}m$text\x1b[0m"
+}
+
+priv fn Styler.bold(s: Styler, t: str) -> str { s.wrap("1", t) }
+priv fn Styler.dim(s: Styler, t: str) -> str { s.wrap("2", t) }
+priv fn Styler.red(s: Styler, t: str) -> str { s.wrap("31", t) }
+priv fn Styler.green(s: Styler, t: str) -> str { s.wrap("32", t) }
+priv fn Styler.yellow(s: Styler, t: str) -> str { s.wrap("33", t) }
+priv fn Styler.magenta(s: Styler, t: str) -> str { s.wrap("35", t) }
+priv fn Styler.cyan(s: Styler, t: str) -> str { s.wrap("36", t) }

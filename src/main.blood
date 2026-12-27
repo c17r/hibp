@@ -1,0 +1,31 @@
+namespace hibp
+
+pub const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let args = std.os.args()
+        let app = hibp.cli.App.new(VERSION)
+        let allow_http = wants_cleartext_http()
+        if allow_http {
+            let cfg = http.ClientReactorConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }
+            provide { http.Client.Reactor(cfg) } {
+                app.run(args.view_of())
+            }
+        } else {
+            provide { http.Client.Live } {
+                app.run(args.view_of())
+            }
+        }
+    }
+}
+
+priv fn wants_cleartext_http() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(hibp.config.ENV_BASE_URL) is .Some(u) {
+        return std.text.lower(u.trim()).starts_with("http://")
+    }
+    false
+}

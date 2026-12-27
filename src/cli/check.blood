@@ -1,0 +1,536 @@
+namespace hibp.cli
+
+priv layer StderrRateWait(show_progress: bool): hibp.api.RateWaitObserver needs { std.sys.Stdio } {
+    fn on_rate_wait(wait_ms: u64, attempt: u64) {
+        if show_progress {
+            let secs = (wait_ms + 500) / 1_000
+            write_err("  Rate limited by HIBP (attempt $attempt), waiting ${secs}s...\n")
+        }
+    }
+}
+
+priv fn cmd_check(a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, http.Client }
+{
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let defs: Vec<FlagDef> = [
+        FlagDef { name: "person", kind: .Str },
+        FlagDef { name: "email", kind: .Str },
+        FlagDef { name: "format", kind: .Str },
+        FlagDef { name: "details", kind: .Bool },
+        FlagDef { name: "compact", kind: .Bool },
+        FlagDef { name: "quiet", kind: .Bool },
+        FlagDef { name: "q", kind: .Bool },
+        FlagDef { name: "fail-on-findings", kind: .Bool },
+        FlagDef { name: "verbose", kind: .Bool },
+        FlagDef { name: "exclude-unverified", kind: .Bool },
+        FlagDef { name: "exclude-spam", kind: .Bool },
+        FlagDef { name: "exclude-retired", kind: .Bool },
+        FlagDef { name: "exclude-pastes", kind: .Bool },
+        FlagDef { name: "exclude-stealer-logs", kind: .Bool },
+    ]
+    let parsed = try {
+        parse_flags_permissive(defs.view_of(), args)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    if !parsed.pos.is_empty() {
+        let joined = std.text.join(parsed.pos, " ")
+        write_err("Unexpected argument(s): $joined\n")
+        return EXIT_ERROR
+    }
+
+    let person_filter = flag_str(parsed, "person", "")
+    let email_filter = flag_str(parsed, "email", "")
+    let format = flag_str(parsed, "format", "text")
+    let details = flag_bool(parsed, "details", false)
+    let compact = flag_bool(parsed, "compact", false)
+    let quiet = flag_bool(parsed, "quiet", false) || flag_bool(parsed, "q", false)
+    let fail_on_findings = flag_bool(parsed, "fail-on-findings", false)
+    let verbose = flag_bool(parsed, "verbose", false)
+    let exclude_unverified = flag_bool(parsed, "exclude-unverified", cfg.exclude_unverified)
+    let exclude_spam = flag_bool(parsed, "exclude-spam", cfg.exclude_spam)
+    let exclude_retired = flag_bool(parsed, "exclude-retired", cfg.exclude_retired)
+    let exclude_pastes = flag_bool(parsed, "exclude-pastes", cfg.exclude_pastes)
+    let exclude_stealer_logs = flag_bool(parsed, "exclude-stealer-logs", cfg.exclude_stealer_logs)
+
+    try {
+        validate_format(format)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let (api_key, _) = cfg.resolve_api_key(global.api_key)
+    if api_key.is_empty() {
+        write_err("Error: HIBP API key is not configured.\n")
+        write_err("Set HIBP_API_KEY in your environment, pass --api-key, or run:\n")
+        write_err("  hibp config set api-key <YOUR_API_KEY>\n")
+        return EXIT_ERROR
+    }
+
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+    let data = try {
+        hibp.store.load(data_path)?
+    } catch {
+        e => {
+            write_err("Error loading data: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let emails_to_check = try {
+        select_emails_to_check(data, person_filter, email_filter)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    if emails_to_check.is_empty() {
+        if !quiet {
+            write_out("No tracked email addresses to check. Add someone with: hibp person add \"Alice\" alice@example.com\n")
+        }
+        return EXIT_OK
+    }
+
+    let show_progress = !quiet && (verbose || (std.sys.Stdio.is_tty(2i32) && !std.text.eq_ignore_ascii_case(format, "json")))
+    let client = new_hibp_client(a, api_key, cfg.resolve_api_base_url())
+
+    let sig_watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([.Int, .Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let check_stealer_logs = !exclude_stealer_logs
+    let sub_summary = ""
+    let interrupted = false
+    let new_ids = Set.new<str>()
+    let check_errors: Vec<hibp.report.EmailCheckError> = []
+    let checked_any = false
+    let auth_failed = false
+
+    provide { StderrRateWait(show_progress) } {
+        // Query subscription status to calibrate RPM and check stealer log availability.
+        let sub_res = try {
+            client.subscription_status()?
+        }
+        match sub_res {
+            .Err(sub_err) => {
+                if sub_err.is_unauthorized() {
+                    write_err("Error: HIBP rejected the API key ($sub_err)\n")
+                    auth_failed = true
+                } else if show_progress {
+                    write_err("Note: could not read subscription status ($sub_err); using default rate limit.\n")
+                }
+            }
+            .Ok(sub) => {
+                if sub.rpm > 0 && a.min_interval_ms_override.is_none() {
+                    client.set_rpm(sub.rpm)
+                }
+                if !sub.includes_stealer_logs {
+                    check_stealer_logs = false
+                }
+                sub_summary = " (Subscription: ${sub.subscription_name}, ${sub.rpm} RPM)"
+            }
+        }
+
+        if !auth_failed {
+            if show_progress {
+                write_err("Checking ${emails_to_check.len()} email(s)...$sub_summary\n")
+            }
+
+            for i in 0..emails_to_check.len() {
+                if is_interrupted(sig_watcher) {
+                    interrupted = true
+                    break
+                }
+                let email = emails_to_check[i].clone()
+                if show_progress {
+                    write_err("  [${i + 1}/${emails_to_check.len()}] $email\n")
+                }
+
+                let now = std.sys.Clock.wall()
+                let email_errs: Vec<str> = []
+                let stealer_note = ""
+
+                // 1. Breaches
+                let breach_res = try {
+                    client.breaches_for_account(email)?
+                }
+                match breach_res {
+                    .Err(err) => {
+                        if err.is_unauthorized() {
+                            write_err("Error: HIBP rejected the API key ($err)\n")
+                            auth_failed = true
+                            break
+                        }
+                        email_errs.push("breaches: $err")
+                    }
+                    .Ok(breaches) => {
+                        for b in move breaches {
+                            let f = hibp.store.Finding {
+                                email: email.clone(),
+                                kind: .Breach,
+                                external_id: b.name.clone(),
+                                breach: .Some(hibp.store.BreachDetails {
+                                    name: move b.name,
+                                    title: move b.title,
+                                    domain: move b.domain,
+                                    breach_date: move b.breach_date,
+                                    added_date: move b.added_date,
+                                    modified_date: move b.modified_date,
+                                    pwn_count: b.pwn_count,
+                                    description: move b.description,
+                                    data_classes: move b.data_classes,
+                                    is_verified: b.is_verified,
+                                    is_fabricated: b.is_fabricated,
+                                    is_sensitive: b.is_sensitive,
+                                    is_retired: b.is_retired,
+                                    is_spam_list: b.is_spam_list,
+                                    is_malware: b.is_malware,
+                                    is_stealer_log: b.is_stealer_log,
+                                    is_subscription_free: b.is_subscription_free,
+                                }),
+                            }
+                            let (is_new, id) = data.upsert_finding(move f, now)
+                            if is_new {
+                                let _ = new_ids.insert(move id)
+                            }
+                        }
+                    }
+                }
+
+                // 2. Pastes
+                if !exclude_pastes && !is_interrupted(sig_watcher) {
+                    let paste_res = try {
+                        client.pastes_for_account(email)?
+                    }
+                    match paste_res {
+                        .Err(err) => {
+                            email_errs.push("pastes: $err")
+                        }
+                        .Ok(pastes) => {
+                            for p in move pastes {
+                                let ext_id = "${p.source}:${p.id}"
+                                let f = hibp.store.Finding {
+                                    email: email.clone(),
+                                    kind: .Paste,
+                                    external_id: move ext_id,
+                                    paste: .Some(hibp.store.PasteDetails {
+                                        source: move p.source,
+                                        id: move p.id,
+                                        title: move p.title,
+                                        date: move p.date,
+                                        email_count: p.email_count,
+                                    }),
+                                }
+                                let (is_new, id) = data.upsert_finding(move f, now)
+                                if is_new {
+                                    let _ = new_ids.insert(move id)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Stealer logs
+                if check_stealer_logs && !is_interrupted(sig_watcher) {
+                    let sl_res = try {
+                        client.stealer_logs_for_email(email)?
+                    }
+                    match sl_res {
+                        .Err(err) => {
+                            if err.is_stealer_logs_unavailable() {
+                                stealer_note = "stealer logs require a Pro subscription and verified email domain"
+                                if verbose && !quiet {
+                                    write_err("    Note: $email ($stealer_note)\n")
+                                }
+                            } else {
+                                email_errs.push("stealer logs: $err")
+                            }
+                        }
+                        .Ok(domains) => {
+                            for dom in move domains {
+                                let f = hibp.store.Finding {
+                                    email: email.clone(),
+                                    kind: .StealerLog,
+                                    external_id: dom.clone(),
+                                    stealer_log: .Some(hibp.store.StealerLogDetails {
+                                        domain: move dom,
+                                    }),
+                                }
+                                let (is_new, id) = data.upsert_finding(move f, now)
+                                if is_new {
+                                    let _ = new_ids.insert(move id)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let err_msg = std.text.join(email_errs, "; ")
+                data.set_email_checked(email, now, err_msg, stealer_note)
+                if !err_msg.is_empty() {
+                    check_errors.push(hibp.report.EmailCheckError {
+                        email: move email,
+                        error: move err_msg,
+                    })
+                }
+                checked_any = true
+            }
+        }
+    }
+
+    if move sig_watcher is .Some(w) {
+        let _ = try std.sys.Signals.close(move w)
+    }
+
+    if auth_failed {
+        if checked_any {
+            let _ = try data.save(data_path)
+        }
+        return EXIT_ERROR
+    }
+
+    if checked_any {
+        try {
+            data.save(data_path)?
+        } catch {
+            e => {
+                write_err("Error saving data file $data_path: $e\n")
+                return EXIT_ERROR
+            }
+        }
+    }
+
+    if interrupted {
+        write_err("Check interrupted (partial progress saved).\n")
+        return EXIT_ERROR
+    }
+
+    if show_progress {
+        write_err("\n")
+    }
+
+    let rep = hibp.report.build(
+        data,
+        hibp.report.Filter {
+            person: person_filter,
+            email: email_filter,
+            exclude_unverified,
+            exclude_spam,
+            exclude_retired,
+            exclude_pastes,
+            exclude_stealer_logs,
+        },
+        new_ids,
+        check_errors.view_of(),
+        std.sys.Clock.wall(),
+    )
+
+    let rendered = hibp.report.render(rep, hibp.report.RenderOptions {
+        format,
+        color: use_color(global.no_color),
+        details,
+        compact,
+        quiet,
+    })
+    if !rendered.is_empty() {
+        write_out(rendered)
+    }
+
+    if !check_errors.is_empty() {
+        return EXIT_ERROR
+    }
+    if fail_on_findings && rep.total_findings > 0 {
+        return EXIT_FINDINGS
+    }
+    EXIT_OK
+}
+
+priv fn is_interrupted(watcher: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if watcher is .Some(w) {
+        let sig = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        sig.is_some()
+    } else {
+        false
+    }
+}
+
+priv fn cmd_report(_a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let defs: Vec<FlagDef> = [
+        FlagDef { name: "person", kind: .Str },
+        FlagDef { name: "email", kind: .Str },
+        FlagDef { name: "all", kind: .Bool },
+        FlagDef { name: "acknowledged", kind: .Bool },
+        FlagDef { name: "format", kind: .Str },
+        FlagDef { name: "details", kind: .Bool },
+        FlagDef { name: "compact", kind: .Bool },
+        FlagDef { name: "quiet", kind: .Bool },
+        FlagDef { name: "q", kind: .Bool },
+        FlagDef { name: "fail-on-findings", kind: .Bool },
+        FlagDef { name: "exclude-unverified", kind: .Bool },
+        FlagDef { name: "exclude-spam", kind: .Bool },
+        FlagDef { name: "exclude-retired", kind: .Bool },
+        FlagDef { name: "exclude-pastes", kind: .Bool },
+        FlagDef { name: "exclude-stealer-logs", kind: .Bool },
+    ]
+    let parsed = try {
+        parse_flags_permissive(defs.view_of(), args)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    if !parsed.pos.is_empty() {
+        let joined = std.text.join(parsed.pos, " ")
+        write_err("Unexpected argument(s): $joined\n")
+        return EXIT_ERROR
+    }
+
+    let person_filter = flag_str(parsed, "person", "")
+    let email_filter = flag_str(parsed, "email", "")
+    let include_all = flag_bool(parsed, "all", false)
+    let only_acked = flag_bool(parsed, "acknowledged", false)
+    let format = flag_str(parsed, "format", "text")
+    let details = flag_bool(parsed, "details", false)
+    let compact = flag_bool(parsed, "compact", false)
+    let quiet = flag_bool(parsed, "quiet", false) || flag_bool(parsed, "q", false)
+    let fail_on_findings = flag_bool(parsed, "fail-on-findings", false)
+    let exclude_unverified = flag_bool(parsed, "exclude-unverified", cfg.exclude_unverified)
+    let exclude_spam = flag_bool(parsed, "exclude-spam", cfg.exclude_spam)
+    let exclude_retired = flag_bool(parsed, "exclude-retired", cfg.exclude_retired)
+    let exclude_pastes = flag_bool(parsed, "exclude-pastes", cfg.exclude_pastes)
+    let exclude_stealer_logs = flag_bool(parsed, "exclude-stealer-logs", cfg.exclude_stealer_logs)
+
+    try {
+        validate_format(format)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+    let data = try {
+        hibp.store.load(data_path)?
+    } catch {
+        e => {
+            write_err("Error loading data: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    if !person_filter.is_empty() && data.find_person_index(person_filter).is_none() {
+        write_err("Error: person \"$person_filter\" not found\n")
+        return EXIT_ERROR
+    }
+
+    let rep = hibp.report.build(
+        data,
+        hibp.report.Filter {
+            person: person_filter,
+            email: email_filter,
+            include_acknowledged: include_all,
+            only_acknowledged: only_acked,
+            exclude_unverified,
+            exclude_spam,
+            exclude_retired,
+            exclude_pastes,
+            exclude_stealer_logs,
+        },
+        Set.new(),
+        [],
+        std.sys.Clock.wall(),
+    )
+
+    let rendered = hibp.report.render(rep, hibp.report.RenderOptions {
+        format,
+        color: use_color(global.no_color),
+        details,
+        compact,
+        quiet,
+    })
+    if !rendered.is_empty() {
+        write_out(rendered)
+    }
+
+    if fail_on_findings && rep.total_findings > 0 {
+        return EXIT_FINDINGS
+    }
+    EXIT_OK
+}
+
+priv fn select_emails_to_check(
+    data: hibp.store.Data,
+    person_filter: str,
+    email_filter: str,
+) -> Vec<str> fails { FlagError } {
+    let norm_email = hibp.store.normalize_email(email_filter)
+
+    if !person_filter.trim().is_empty() {
+        let .Some(idx) = data.find_person_index(person_filter) else {
+            fail FlagError { message: "person \"$person_filter\" not found" }
+        }
+        let person_name = data.people[idx].name.clone()
+        if norm_email.is_empty() {
+            return data.people[idx].emails.clone()
+        }
+        for em in data.people[idx].emails {
+            if em == norm_email {
+                return [em.clone()]
+            }
+        }
+        fail FlagError { message: "email \"$norm_email\" is not associated with \"$person_name\"" }
+    }
+
+    if !norm_email.is_empty() {
+        for em in data.all_tracked_emails() {
+            if em == norm_email {
+                return [em.clone()]
+            }
+        }
+        fail FlagError { message: "email \"$norm_email\" is not tracked under any person" }
+    }
+
+    data.all_tracked_emails()
+}
+
+priv fn validate_format(format: str) fails { FlagError } {
+    match std.text.lower(format.trim()) {
+        "text" | "json" => ()
+        _ => fail FlagError { message: "unsupported format \"$format\" (expected text or json)" }
+    }
+}

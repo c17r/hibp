@@ -1,0 +1,495 @@
+namespace hibp.api
+
+pub const DEFAULT_BASE_URL: str = "https://haveibeenpwned.com/api/v3"
+pub const DEFAULT_USER_AGENT: str = "hibp-cli/1.0"
+pub const DEFAULT_RPM: i64 = 10
+pub const MAX_RETRIES_429: u64 = 5
+pub const MAX_RETRIES_5XX: u64 = 3
+pub const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024
+
+/// Optional observer notified whenever HIBP responds with HTTP 429 and the client waits.
+pub shareable service RateWaitObserver default RateWaitObserver.Quiet {
+    fn on_rate_wait(wait_ms: u64, attempt: u64)
+}
+
+pub layer RateWaitObserver.Quiet: RateWaitObserver {
+    fn on_rate_wait(_wait_ms: u64, _attempt: u64) {}
+}
+
+@derive(std.Eq, std.Show)
+pub struct Breach {
+    pub name: str = "",
+    pub title: str = "",
+    pub domain: str = "",
+    pub breach_date: str = "",
+    pub added_date: str = "",
+    pub modified_date: str = "",
+    pub pwn_count: i64 = 0,
+    pub description: str = "",
+    pub logo_path: str = "",
+    pub data_classes: Vec<str> = [],
+    pub is_verified: bool = false,
+    pub is_fabricated: bool = false,
+    pub is_sensitive: bool = false,
+    pub is_retired: bool = false,
+    pub is_spam_list: bool = false,
+    pub is_malware: bool = false,
+    pub is_subscription_free: bool = false,
+    pub is_stealer_log: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Paste {
+    pub source: str = "",
+    pub id: str = "",
+    pub title: str = "",
+    pub date: str = "",
+    pub email_count: i64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SubscriptionStatus {
+    pub subscription_name: str = "",
+    pub description: str = "",
+    pub subscribed_until: str = "",
+    pub rpm: i64 = 0,
+    pub domain_search_max_breached_accounts: Option<i64> = .None,
+    pub includes_stealer_logs: bool = false,
+}
+
+@derive(std.Json)
+priv struct RawBreach {
+    @std.Json(rename: "Name")
+    name: Option<str> = .None,
+    @std.Json(rename: "Title")
+    title: Option<str> = .None,
+    @std.Json(rename: "Domain")
+    domain: Option<str> = .None,
+    @std.Json(rename: "BreachDate")
+    breach_date: Option<str> = .None,
+    @std.Json(rename: "AddedDate")
+    added_date: Option<str> = .None,
+    @std.Json(rename: "ModifiedDate")
+    modified_date: Option<str> = .None,
+    @std.Json(rename: "PwnCount")
+    pwn_count: Option<i64> = .None,
+    @std.Json(rename: "Description")
+    description: Option<str> = .None,
+    @std.Json(rename: "LogoPath")
+    logo_path: Option<str> = .None,
+    @std.Json(rename: "DataClasses")
+    data_classes: Option<Vec<str>> = .None,
+    @std.Json(rename: "IsVerified")
+    is_verified: Option<bool> = .None,
+    @std.Json(rename: "IsFabricated")
+    is_fabricated: Option<bool> = .None,
+    @std.Json(rename: "IsSensitive")
+    is_sensitive: Option<bool> = .None,
+    @std.Json(rename: "IsRetired")
+    is_retired: Option<bool> = .None,
+    @std.Json(rename: "IsSpamList")
+    is_spam_list: Option<bool> = .None,
+    @std.Json(rename: "IsMalware")
+    is_malware: Option<bool> = .None,
+    @std.Json(rename: "IsSubscriptionFree")
+    is_subscription_free: Option<bool> = .None,
+    @std.Json(rename: "IsStealerLog")
+    is_stealer_log: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct RawPaste {
+    @std.Json(rename: "Source")
+    source: Option<str> = .None,
+    @std.Json(rename: "Id")
+    id: Option<str> = .None,
+    @std.Json(rename: "Title")
+    title: Option<str> = .None,
+    @std.Json(rename: "Date")
+    date: Option<str> = .None,
+    @std.Json(rename: "EmailCount")
+    email_count: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct RawSubscriptionStatus {
+    @std.Json(rename: "SubscriptionName")
+    subscription_name: Option<str> = .None,
+    @std.Json(rename: "Description")
+    description: Option<str> = .None,
+    @std.Json(rename: "SubscribedUntil")
+    subscribed_until: Option<str> = .None,
+    @std.Json(rename: "Rpm")
+    rpm: Option<i64> = .None,
+    @std.Json(rename: "DomainSearchMaxBreachedAccounts")
+    domain_search_max_breached_accounts: Option<i64> = .None,
+    @std.Json(rename: "IncludesStealerLogs")
+    includes_stealer_logs: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct ErrorPayload {
+    message: Option<str> = .None,
+    title: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub enum ApiError {
+    HttpStatus { status: u16, endpoint: str, message: str },
+    StealerLogsUnavailable { detail: str },
+    Transport { endpoint: str, message: str },
+    Decode { context: str, message: str },
+}
+
+impl std.Show for ApiError {
+    fn show(e: ApiError, mut s: str) {
+        match e {
+            .HttpStatus { status, endpoint, message } => {
+                if !message.is_empty() {
+                    s.push("HIBP API error (HTTP $status on $endpoint): $message")
+                } else {
+                    s.push("HIBP API error (HTTP $status on $endpoint)")
+                }
+            }
+            .StealerLogsUnavailable { detail } => {
+                if !detail.is_empty() {
+                    s.push("stealer logs unavailable for this email or subscription: $detail")
+                } else {
+                    s.push("stealer logs unavailable for this email or subscription")
+                }
+            }
+            .Transport { endpoint, message } => s.push("request $endpoint: $message")
+            .Decode { context, message } => s.push("decode $context: $message")
+        }
+    }
+}
+
+pub fn ApiError.is_unauthorized(e: ApiError) -> bool {
+    e is .HttpStatus { status: 401u16, .. }
+}
+
+pub fn ApiError.is_stealer_logs_unavailable(e: ApiError) -> bool {
+    e is .StealerLogsUnavailable { .. }
+}
+
+pub struct Client {
+    pub base_url: str,
+    pub api_key: str,
+    pub user_agent: str,
+    pub min_interval_ms: u64,
+    priv last_req_ns: u64 = 0,
+    priv has_last_req: bool = false,
+}
+
+pub fn Client.new(api_key: str) -> Client {
+    Client {
+        base_url: DEFAULT_BASE_URL,
+        api_key: api_key.trim(),
+        user_agent: DEFAULT_USER_AGENT,
+        min_interval_ms: interval_for_rpm(DEFAULT_RPM),
+    }
+}
+
+pub fn Client.with_base_url(move c: Client, url: str) -> Client {
+    let trimmed = hibp.config.trim_trailing_slashes(url.trim())
+    if !trimmed.is_empty() {
+        c.base_url = trimmed
+    }
+    c
+}
+
+pub fn Client.with_user_agent(move c: Client, ua: str) -> Client {
+    if !ua.trim().is_empty() {
+        c.user_agent = ua.clone()
+    }
+    c
+}
+
+pub fn Client.with_min_interval_ms(move c: Client, ms: u64) -> Client {
+    c.min_interval_ms = ms
+    c
+}
+
+pub fn Client.set_rpm(mut c: Client, rpm: i64) {
+    c.min_interval_ms = interval_for_rpm(rpm)
+}
+
+pub fn interval_for_rpm(rpm: i64) -> u64 {
+    let effective = if rpm <= 0 { DEFAULT_RPM } else { rpm }
+    let base_ms: u64 = 60_000 / effective.to_u64()
+    let cushion_ms: u64 = if base_ms < 300 { 50 } else { 200 }
+    base_ms + cushion_ms
+}
+
+pub fn Client.subscription_status(mut c: Client) -> SubscriptionStatus
+    needs { http.Client, std.sys.Clock, RateWaitObserver }
+    fails { ApiError }
+{
+    let (body, status) = c.do_get("/subscription/status", false)?
+    if status != 200u16 {
+        fail ApiError.HttpStatus {
+            status,
+            endpoint: "/subscription/status",
+            message: extract_error_message(body.view_of()),
+        }
+    }
+    let raw = try {
+        std.json.decode_bytes<RawSubscriptionStatus>(body.view_of())?
+    } catch {
+        e => fail ApiError.Decode { context: "subscription status", message: e.format() }
+    }
+    SubscriptionStatus {
+        subscription_name: raw.subscription_name ?? "",
+        description: raw.description ?? "",
+        subscribed_until: raw.subscribed_until ?? "",
+        rpm: raw.rpm ?? 0,
+        domain_search_max_breached_accounts: raw.domain_search_max_breached_accounts,
+        includes_stealer_logs: raw.includes_stealer_logs ?? false,
+    }
+}
+
+pub fn Client.breaches_for_account(mut c: Client, email: str) -> Vec<Breach>
+    needs { http.Client, std.sys.Clock, RateWaitObserver }
+    fails { ApiError }
+{
+    let endpoint = "/breachedaccount/${escape_path_segment(email)}?truncateResponse=false&includeUnverified=true"
+    let (body, status) = c.do_get(endpoint, true)?
+    if status == 404u16 {
+        return []
+    }
+    if status != 200u16 {
+        fail ApiError.HttpStatus {
+            status,
+            endpoint: "/breachedaccount",
+            message: extract_error_message(body.view_of()),
+        }
+    }
+    let raw_list = try {
+        std.json.decode_bytes<Vec<RawBreach>>(body.view_of())?
+    } catch {
+        e => fail ApiError.Decode { context: "breaches for $email", message: e.format() }
+    }
+    let out: Vec<Breach> = []
+    for r in move raw_list {
+        out.push(Breach {
+            name: r.name ?? "",
+            title: r.title ?? "",
+            domain: r.domain ?? "",
+            breach_date: r.breach_date ?? "",
+            added_date: r.added_date ?? "",
+            modified_date: r.modified_date ?? "",
+            pwn_count: r.pwn_count ?? 0,
+            description: r.description ?? "",
+            logo_path: r.logo_path ?? "",
+            data_classes: r.data_classes ?? [],
+            is_verified: r.is_verified ?? false,
+            is_fabricated: r.is_fabricated ?? false,
+            is_sensitive: r.is_sensitive ?? false,
+            is_retired: r.is_retired ?? false,
+            is_spam_list: r.is_spam_list ?? false,
+            is_malware: r.is_malware ?? false,
+            is_subscription_free: r.is_subscription_free ?? false,
+            is_stealer_log: r.is_stealer_log ?? false,
+        })
+    }
+    out
+}
+
+pub fn Client.pastes_for_account(mut c: Client, email: str) -> Vec<Paste>
+    needs { http.Client, std.sys.Clock, RateWaitObserver }
+    fails { ApiError }
+{
+    let endpoint = "/pasteaccount/${escape_path_segment(email)}"
+    let (body, status) = c.do_get(endpoint, true)?
+    if status == 404u16 {
+        return []
+    }
+    if status != 200u16 {
+        fail ApiError.HttpStatus {
+            status,
+            endpoint: "/pasteaccount",
+            message: extract_error_message(body.view_of()),
+        }
+    }
+    let raw_list = try {
+        std.json.decode_bytes<Vec<RawPaste>>(body.view_of())?
+    } catch {
+        e => fail ApiError.Decode { context: "pastes for $email", message: e.format() }
+    }
+    let out: Vec<Paste> = []
+    for r in move raw_list {
+        out.push(Paste {
+            source: r.source ?? "",
+            id: r.id ?? "",
+            title: r.title ?? "",
+            date: r.date ?? "",
+            email_count: r.email_count ?? 0,
+        })
+    }
+    out
+}
+
+pub fn Client.stealer_logs_for_email(mut c: Client, email: str) -> Vec<str>
+    needs { http.Client, std.sys.Clock, RateWaitObserver }
+    fails { ApiError }
+{
+    let endpoint = "/stealerlogsbyemail/${escape_path_segment(email)}"
+    let (body, status) = c.do_get(endpoint, true)?
+    if status == 404u16 {
+        return []
+    }
+    if status == 401u16 || status == 403u16 {
+        fail ApiError.StealerLogsUnavailable { detail: extract_error_message(body.view_of()) }
+    }
+    if status != 200u16 {
+        fail ApiError.HttpStatus {
+            status,
+            endpoint: "/stealerlogsbyemail",
+            message: extract_error_message(body.view_of()),
+        }
+    }
+    try {
+        std.json.decode_bytes<Vec<str>>(body.view_of())?
+    } catch {
+        e => fail ApiError.Decode { context: "stealer logs for $email", message: e.format() }
+    }
+}
+
+priv fn escape_path_segment(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn Client.wait_for_slot(c: Client) needs { std.sys.Clock } {
+    if c.min_interval_ms == 0 || !c.has_last_req {
+        return
+    }
+    let now_ns = std.sys.Clock.now()
+    let interval_ns = c.min_interval_ms * 1_000_000
+    if now_ns >= c.last_req_ns {
+        let elapsed = now_ns - c.last_req_ns
+        if elapsed < interval_ns {
+            let remaining_ns = interval_ns - elapsed
+            std.sys.Clock.sleep(std.time.nanos(remaining_ns))
+        }
+    }
+}
+
+priv fn Client.do_get(
+    mut c: Client,
+    path: str,
+    rate_limited: bool,
+) -> (Vec<u8>, u16)
+    needs { http.Client, std.sys.Clock, RateWaitObserver }
+    fails { ApiError }
+{
+    let full_url = "${c.base_url}$path"
+    let retries_429: u64 = 0
+    let retries_5xx: u64 = 0
+
+    while true {
+        if rate_limited {
+            c.wait_for_slot()
+        }
+
+        let req = try {
+            http.ClientRequest.get(full_url)
+                .with_header("hibp-api-key", c.api_key)?
+                .with_header("user-agent", c.user_agent)?
+                .with_header("accept", "application/json")?
+                .with_timeout(http.ClientTimeout { total_ms: 30_000 })
+                .with_max_response_bytes(MAX_RESPONSE_BYTES)
+        } catch {
+            e => fail ApiError.Transport { endpoint: path.clone(), message: "build request: $e" }
+        }
+
+        if rate_limited {
+            c.last_req_ns = std.sys.Clock.now()
+            c.has_last_req = true
+        }
+
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            e => fail ApiError.Transport { endpoint: path.clone(), message: e.describe() }
+        }
+
+        if resp.status == 429u16 {
+            retries_429 += 1
+            if retries_429 > MAX_RETRIES_429 {
+                let detail = extract_error_message(resp.body.view_of())
+                fail ApiError.HttpStatus {
+                    status: resp.status,
+                    endpoint: path.clone(),
+                    message: "rate limit exceeded after retries: $detail",
+                }
+            }
+            let wait_ms = parse_retry_after_ms(resp.header("Retry-After") ?? "")
+            RateWaitObserver.on_rate_wait(wait_ms, retries_429)
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+            continue
+        }
+
+        if resp.status >= 500u16 && resp.status <= 599u16 {
+            retries_5xx += 1
+            if retries_5xx <= MAX_RETRIES_5XX {
+                let backoff_ms = retries_5xx * 1_000
+                std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
+                continue
+            }
+        }
+
+        return (move resp.body, resp.status)
+    }
+
+    fail ApiError.Transport { endpoint: path.clone(), message: "unreachable" }
+}
+
+pub fn parse_retry_after_ms(hdr: str) -> u64 needs { std.sys.Clock } {
+    let trimmed = hdr.trim()
+    if trimmed.is_empty() {
+        return 6_000
+    }
+    if http.parse_retry_after_secs(trimmed) is .Some(secs) {
+        if secs > 0 {
+            return (secs + 1) * 1_000
+        }
+    }
+    if http.parse_date(trimmed) is .Some(target) {
+        let now = std.sys.Clock.wall()
+        if target.ns > now.ns {
+            let diff_ms = ((target.ns - now.ns) / 1_000_000).to_u64()
+            return diff_ms + 1_000
+        }
+    }
+    6_000
+}
+
+pub fn extract_error_message(body: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(body)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let payload = try {
+        std.json.decode_bytes<ErrorPayload>(body)?
+    } catch {
+        std.json.Bad { .. } => ErrorPayload {}
+    }
+    if payload.message is .Some(m) {
+        if !m.is_empty() {
+            return m
+        }
+    }
+    if payload.title is .Some(t) {
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if trimmed.len() > 200 {
+        let end = trimmed.floor_char_boundary(200)
+        return "${trimmed[0..end]}..."
+    }
+    trimmed
+}

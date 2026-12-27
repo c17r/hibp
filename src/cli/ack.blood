@@ -1,0 +1,528 @@
+namespace hibp.cli
+
+priv struct LineReader {
+    buf: std.bytes.Bytes,
+    pos: u64,
+    eof: bool,
+}
+
+priv fn LineReader.new() -> LineReader {
+    LineReader {
+        buf: std.bytes.Bytes.new(),
+        pos: 0,
+        eof: false,
+    }
+}
+
+/// Reads one `\n`-terminated line from stdin. Returns `.None` on EOF with no remaining bytes.
+priv fn LineReader.read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } {
+    while true {
+        let view = r.buf.view_of()
+        let i = r.pos
+        while i < view.len {
+            if view[i] == '\n' {
+                let slice = view[r.pos..(i + 1)]
+                let line = std.text.from_utf8_lossy(slice)
+                r.pos = i + 1
+                return .Some(line)
+            }
+            i += 1
+        }
+        if r.eof {
+            if r.pos < view.len {
+                let slice = view[r.pos..view.len]
+                let line = std.text.from_utf8_lossy(slice)
+                r.pos = view.len
+                return .Some(line)
+            }
+            return .None
+        }
+        let n = try {
+            std.sys.Stdio.read_in(mut r.buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            r.eof = true
+        }
+    }
+    .None
+}
+
+priv struct InteractiveAckOptions {
+    person_filter: str,
+    email_filter: str,
+    kind_filter: str,
+    show_details: bool,
+}
+
+priv struct ReviewEntry {
+    person_name: str,
+    finding: hibp.store.Finding,
+}
+
+priv fn cmd_ack(_a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let defs: Vec<FlagDef> = [
+        FlagDef { name: "note", kind: .Str },
+        FlagDef { name: "person", kind: .Str },
+        FlagDef { name: "email", kind: .Str },
+        FlagDef { name: "kind", kind: .Str },
+        FlagDef { name: "all", kind: .Bool },
+        FlagDef { name: "interactive", kind: .Bool },
+        FlagDef { name: "i", kind: .Bool },
+        FlagDef { name: "details", kind: .Bool },
+    ]
+    let parsed = try {
+        parse_flags_permissive(defs.view_of(), args)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let note = flag_str(parsed, "note", "")
+    let person_filter = flag_str(parsed, "person", "")
+    let email_filter = flag_str(parsed, "email", "")
+    let kind_filter = flag_str(parsed, "kind", "")
+    let all_flag = flag_bool(parsed, "all", false)
+    let interactive = flag_bool(parsed, "interactive", false) || flag_bool(parsed, "i", false)
+    let show_details = flag_bool(parsed, "details", false)
+    let ids = parsed.pos.clone()
+
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+    let data = try {
+        hibp.store.load(data_path)?
+    } catch {
+        e => {
+            write_err("Error loading data: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let has_bulk_filter = all_flag || !person_filter.is_empty() || !email_filter.is_empty() || !kind_filter.is_empty()
+    let want_interactive = interactive || (ids.is_empty() && !has_bulk_filter)
+
+    if want_interactive {
+        if !ids.is_empty() {
+            write_err("Error: cannot combine explicit finding IDs with interactive mode.\n")
+            return EXIT_ERROR
+        }
+        return run_interactive_ack(mut data, data_path, InteractiveAckOptions {
+            person_filter,
+            email_filter,
+            kind_filter,
+            show_details,
+        })
+    }
+
+    if !ids.is_empty() && has_bulk_filter {
+        write_err("Error: specify either finding IDs or filter flags (--all/--person/--email/--kind), not both.\n")
+        return EXIT_ERROR
+    }
+
+    let now = std.sys.Clock.wall()
+    let changed_count: u64 = 0
+
+    if !ids.is_empty() {
+        for id in ids {
+            let (f, changed) = try {
+                data.acknowledge(id, note, now)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if changed {
+                changed_count += 1
+                write_out("Acknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+            } else {
+                write_out("Already acknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+            }
+        }
+    } else {
+        if !person_filter.is_empty() && data.find_person_index(person_filter).is_none() {
+            write_err("Error: person \"$person_filter\" not found\n")
+            return EXIT_ERROR
+        }
+        let norm_kind = try {
+            parse_kind_filter(kind_filter)?
+        } catch {
+            e => {
+                write_err("Error: $e\n")
+                return EXIT_ERROR
+            }
+        }
+        let targets = collect_matching_unacked(data, person_filter, email_filter, norm_kind)
+        if targets.is_empty() {
+            write_out("No matching unacknowledged findings.\n")
+            return EXIT_OK
+        }
+        for id in targets {
+            let (f, changed) = try {
+                data.acknowledge(id, note, now)?
+            } catch {
+                e => {
+                    write_err("Error: $e\n")
+                    return EXIT_ERROR
+                }
+            }
+            if changed {
+                changed_count += 1
+                write_out("Acknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+            }
+        }
+    }
+
+    if changed_count > 0 || !note.is_empty() {
+        try {
+            data.save(data_path)?
+        } catch {
+            e => {
+                write_err("Error saving data: $e\n")
+                return EXIT_ERROR
+            }
+        }
+    }
+    write_out("Done ($changed_count newly acknowledged).\n")
+    EXIT_OK
+}
+
+priv fn run_interactive_ack(
+    mut data: hibp.store.Data,
+    data_path: str,
+    opts: InteractiveAckOptions,
+) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    if !opts.person_filter.is_empty() && data.find_person_index(opts.person_filter).is_none() {
+        write_err("Error: person \"${opts.person_filter}\" not found\n")
+        return EXIT_ERROR
+    }
+    let norm_kind = try {
+        parse_kind_filter(opts.kind_filter)?
+    } catch {
+        e => {
+            write_err("Error: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let rep = hibp.report.build(
+        data,
+        hibp.report.Filter {
+            person: opts.person_filter.clone(),
+            email: opts.email_filter.clone(),
+        },
+        Set.new(),
+        [],
+        std.sys.Clock.wall(),
+    )
+
+    let entries: Vec<ReviewEntry> = []
+    let seen = Set.new<str>()
+    for p in rep.people {
+        for em in p.emails {
+            for item in em.findings {
+                if norm_kind is .Some(k) {
+                    if item.finding.kind != k {
+                        continue
+                    }
+                }
+                if seen.contains(item.finding.id) {
+                    continue
+                }
+                let _ = seen.insert(item.finding.id.clone())
+                entries.push(ReviewEntry {
+                    person_name: p.name.clone(),
+                    finding: item.finding.clone(),
+                })
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        write_out("No unacknowledged findings to review.\n")
+        return EXIT_OK
+    }
+
+    let reader = LineReader.new()
+    let acked: u64 = 0
+    let ack_all_remaining = false
+    let quit = false
+
+    for i in 0..entries.len() {
+        if quit {
+            break
+        }
+        let entry = entries[i].clone()
+        let f = entry.finding.clone()
+        if ack_all_remaining {
+            let res = try { data.acknowledge(f.id, "", std.sys.Clock.wall())? }
+            if res is .Ok((_, true)) {
+                acked += 1
+                write_out("Acknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+            }
+            continue
+        }
+
+        write_out("\n[${i + 1}/${entries.len()}] ${entry.person_name} — ${f.email}\n")
+        write_out("  ID:   ${f.id} (${f.kind})\n")
+        write_out("  Item: ${f.display_name()}\n")
+        if f.kind == .Breach {
+            if f.breach is .Some(b) {
+                if !b.breach_date.is_empty() {
+                    write_out("  Date: ${b.breach_date}\n")
+                }
+                if !b.data_classes.is_empty() {
+                    let classes = std.text.join(b.data_classes, ", ")
+                    write_out("  Data: $classes\n")
+                }
+                let tags = hibp.report.breach_tags(b)
+                if !tags.is_empty() {
+                    let joined = std.text.join(tags, ", ")
+                    write_out("  Tags: $joined\n")
+                }
+            }
+        }
+
+        if opts.show_details {
+            print_finding_details(f)
+        }
+
+        while true {
+            write_out("Acknowledge? [y]es / [n]o / [d]etails / [c]omment+yes / [a]ll remaining / [q]uit (default: n): ")
+            let .Some(line) = reader.read_line() else {
+                quit = true
+                break
+            }
+            let choice = std.text.lower(line.trim())
+            match choice {
+                "d" | "detail" | "details" | "desc" | "description" | "info" => {
+                    print_finding_details(f)
+                    continue
+                }
+                "y" | "yes" => {
+                    let res = try { data.acknowledge(f.id, "", std.sys.Clock.wall())? }
+                    if res is .Ok((_, true)) {
+                        acked += 1
+                        write_out("  -> Acknowledged.\n")
+                    }
+                    break
+                }
+                "c" | "comment" => {
+                    write_out("  Note: ")
+                    let note_line = reader.read_line() ?? ""
+                    let res = try { data.acknowledge(f.id, note_line.trim(), std.sys.Clock.wall())? }
+                    if res is .Ok((_, true)) {
+                        acked += 1
+                        write_out("  -> Acknowledged with note.\n")
+                    }
+                    break
+                }
+                "a" | "all" => {
+                    ack_all_remaining = true
+                    let res = try { data.acknowledge(f.id, "", std.sys.Clock.wall())? }
+                    if res is .Ok((_, true)) {
+                        acked += 1
+                        write_out("Acknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+                    }
+                    break
+                }
+                "q" | "quit" => {
+                    quit = true
+                    break
+                }
+                _ => {
+                    write_out("  -> Skipped.\n")
+                    break
+                }
+            }
+        }
+    }
+
+    if acked > 0 {
+        try {
+            data.save(data_path)?
+        } catch {
+            e => {
+                write_err("Error saving data: $e\n")
+                return EXIT_ERROR
+            }
+        }
+    }
+    write_out("\nAcknowledged $acked item(s).\n")
+    EXIT_OK
+}
+
+priv fn print_finding_details(f: hibp.store.Finding) needs { std.sys.Clock, std.sys.Stdio } {
+    match f.kind {
+        .Breach => {
+            if f.breach is .Some(b) {
+                if !b.domain.is_empty() {
+                    write_out("  Domain:   ${b.domain}\n")
+                }
+                if b.pwn_count > 0 {
+                    write_out("  Accounts: ${hibp.report.format_int_with_commas(b.pwn_count)}\n")
+                }
+                if !b.added_date.is_empty() {
+                    write_out("  Added:    ${b.added_date}\n")
+                }
+                if !b.modified_date.is_empty() && b.modified_date != b.added_date {
+                    write_out("  Modified: ${b.modified_date}\n")
+                }
+                let desc = hibp.report.strip_html(b.description)
+                if !desc.is_empty() {
+                    write_out("  Description:\n")
+                    for line in hibp.report.wrap_text(desc, 78) {
+                        write_out("    $line\n")
+                    }
+                } else {
+                    write_out("  Description: (none provided by HIBP)\n")
+                }
+            }
+        }
+        .Paste => {
+            if f.paste is .Some(p) {
+                write_out("  Source:   ${p.source} (ID: ${p.id})\n")
+                if !p.title.is_empty() {
+                    write_out("  Title:    ${p.title}\n")
+                }
+                if !p.date.is_empty() {
+                    write_out("  Date:     ${p.date}\n")
+                }
+                if p.email_count > 0 {
+                    write_out("  Emails:   ${hibp.report.format_int_with_commas(p.email_count)}\n")
+                }
+            }
+        }
+        .StealerLog => {
+            if f.stealer_log is .Some(s) {
+                write_out("  Details:  Email appeared in infostealer log for website domain ${s.domain}\n")
+                let first_str = format_local_datetime(f.first_seen_at)
+                let last_str = format_local_datetime(f.last_seen_at)
+                write_out("  First seen: $first_str | Last seen: $last_str\n")
+            }
+        }
+    }
+    if !f.ack_note.is_empty() {
+        write_out("  Note:     ${f.ack_note}\n")
+    }
+}
+
+priv fn cmd_unack(_a: App, global: GlobalOpts, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    if args.len == 0 {
+        write_err("Usage: hibp unack <id...>\n")
+        return EXIT_ERROR
+    }
+
+    let (cfg, _) = try {
+        load_config(global)?
+    } catch {
+        e => {
+            write_err("Error loading config: $e\n")
+            return EXIT_ERROR
+        }
+    }
+    let (data_path, _) = cfg.resolve_data_file(global.data_file)
+    let data = try {
+        hibp.store.load(data_path)?
+    } catch {
+        e => {
+            write_err("Error loading data: $e\n")
+            return EXIT_ERROR
+        }
+    }
+
+    let changed_count: u64 = 0
+    for id in args {
+        let (f, changed) = try {
+            data.unacknowledge(id)?
+        } catch {
+            e => {
+                write_err("Error: $e\n")
+                return EXIT_ERROR
+            }
+        }
+        if changed {
+            changed_count += 1
+            write_out("Unacknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+        } else {
+            write_out("Not currently acknowledged [${f.id}] ${f.display_name()} (${f.email})\n")
+        }
+    }
+
+    if changed_count > 0 {
+        try {
+            data.save(data_path)?
+        } catch {
+            e => {
+                write_err("Error saving data: $e\n")
+                return EXIT_ERROR
+            }
+        }
+    }
+    EXIT_OK
+}
+
+priv fn parse_kind_filter(raw: str) -> Option<hibp.store.FindingKind> fails { FlagError } {
+    match std.text.lower(raw.trim()) {
+        "" => .None
+        "breach" | "breaches" => .Some(.Breach)
+        "paste" | "pastes" => .Some(.Paste)
+        "stealer_log" | "stealer-log" | "stealer" | "stealer_logs" | "stealer-logs" => .Some(.StealerLog)
+        _ => fail FlagError { message: "unknown kind \"$raw\" (valid: breach, paste, stealer_log)" }
+    }
+}
+
+priv fn collect_matching_unacked(
+    data: hibp.store.Data,
+    person_filter: str,
+    email_filter: str,
+    kind: Option<hibp.store.FindingKind>,
+) -> Vec<str> {
+    let has_person = !person_filter.is_empty()
+    let allowed_emails = Set.new<str>()
+    if has_person {
+        if data.find_person_index(person_filter) is .Some(idx) {
+            for em in data.people[idx].emails {
+                let _ = allowed_emails.insert(em.clone())
+            }
+        }
+    }
+    let norm_email = hibp.store.normalize_email(email_filter)
+
+    let ids: Vec<str> = []
+    for f in data.findings {
+        if f.is_acknowledged() {
+            continue
+        }
+        if has_person && !allowed_emails.contains(f.email) {
+            continue
+        }
+        if !norm_email.is_empty() && f.email != norm_email {
+            continue
+        }
+        if kind is .Some(k) {
+            if f.kind != k {
+                continue
+            }
+        }
+        ids.push(f.id.clone())
+    }
+    ids
+}

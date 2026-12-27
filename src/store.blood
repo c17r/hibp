@@ -1,0 +1,655 @@
+namespace hibp.store
+
+pub const SCHEMA_VERSION: u64 = 1
+
+@derive(std.Eq)
+pub struct StoreError {
+    pub message: str,
+}
+
+impl std.Show for StoreError {
+    fn show(e: StoreError, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FindingKind {
+    Breach,
+    Paste,
+    StealerLog,
+}
+
+pub fn FindingKind.as_str(k: FindingKind) -> str {
+    match k {
+        .Breach => "breach"
+        .Paste => "paste"
+        .StealerLog => "stealer_log"
+    }
+}
+
+impl std.Show for FindingKind {
+    fn show(k: FindingKind, mut s: str) {
+        s.push(k.as_str())
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Data {
+    pub version: u64 = SCHEMA_VERSION,
+    pub people: Vec<Person> = [],
+    @std.Json(omit_empty: true)
+    pub emails: Map<str, EmailMeta> = Map.new(),
+    pub findings: Vec<Finding> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Person {
+    pub name: str,
+    pub emails: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EmailMeta {
+    @std.Json(omit_empty: true)
+    pub last_checked_at: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub last_error: str = "",
+    @std.Json(omit_empty: true)
+    pub stealer_log_note: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Finding {
+    pub id: str = "",
+    pub email: str = "",
+    pub kind: FindingKind = .Breach,
+    pub external_id: str = "",
+    pub first_seen_at: str = "",
+    pub last_seen_at: str = "",
+    @std.Json(omit_empty: true)
+    pub acknowledged_at: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub ack_note: str = "",
+    @std.Json(omit_empty: true)
+    pub breach: Option<BreachDetails> = .None,
+    @std.Json(omit_empty: true)
+    pub paste: Option<PasteDetails> = .None,
+    @std.Json(omit_empty: true)
+    pub stealer_log: Option<StealerLogDetails> = .None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BreachDetails {
+    pub name: str = "",
+    pub title: str = "",
+    @std.Json(omit_empty: true)
+    pub domain: str = "",
+    @std.Json(omit_empty: true)
+    pub breach_date: str = "",
+    @std.Json(omit_empty: true)
+    pub added_date: str = "",
+    @std.Json(omit_empty: true)
+    pub modified_date: str = "",
+    pub pwn_count: i64 = 0,
+    @std.Json(omit_empty: true)
+    pub description: str = "",
+    @std.Json(omit_empty: true)
+    pub data_classes: Vec<str> = [],
+    pub is_verified: bool = false,
+    pub is_fabricated: bool = false,
+    pub is_sensitive: bool = false,
+    pub is_retired: bool = false,
+    pub is_spam_list: bool = false,
+    pub is_malware: bool = false,
+    pub is_stealer_log: bool = false,
+    pub is_subscription_free: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PasteDetails {
+    pub source: str = "",
+    pub id: str = "",
+    @std.Json(omit_empty: true)
+    pub title: str = "",
+    @std.Json(omit_empty: true)
+    pub date: str = "",
+    pub email_count: i64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StealerLogDetails {
+    pub domain: str = "",
+}
+
+pub fn Data.new() -> Data {
+    Data {
+        version: SCHEMA_VERSION,
+        people: [],
+        emails: Map.new(),
+        findings: [],
+    }
+}
+
+pub fn load(path: str) -> Data needs { std.sys.Fs } fails { StoreError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Data.new(),
+        std.sys.IoError { kind, path: p } => fail StoreError { message: "read data file $path: $kind ($p)" },
+        std.Malformed { .. } => fail StoreError { message: "read data file $path: invalid UTF-8" },
+    }
+    if raw.trim().is_empty() {
+        return Data.new()
+    }
+    let d = try {
+        std.json.decode<Data>(raw)?
+    } catch {
+        e => fail StoreError { message: "parse data file $path: ${e.format()}" }
+    }
+    if d.version == 0 {
+        d.version = SCHEMA_VERSION
+    }
+    if d.version > SCHEMA_VERSION {
+        fail StoreError {
+            message: "data file $path has unsupported schema version ${d.version} (max supported $SCHEMA_VERSION)"
+        }
+    }
+    d
+}
+
+/// Writes the data file atomically using a temporary file in the same directory
+/// (`std.sys.Fs.write` delegates to `std.os.save_atomic` with fsync + rename)
+/// so shared/cloud-synced drives never observe a half-written file.
+pub fn Data.save(mut d: Data, path: str) needs { std.sys.Fs } fails { StoreError } {
+    d.normalize()
+
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() && dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail StoreError { message: "create data directory $dir: $e" }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<Data>(d, std.json.PrettyOptions { indent: 2 }, mut out)
+    out.push_byte('\n')
+
+    try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+    } catch {
+        e => fail StoreError { message: "write data file $path: $e" }
+    }
+}
+
+pub fn Data.normalize(mut d: Data) {
+    if d.version == 0 {
+        d.version = SCHEMA_VERSION
+    }
+
+    for i in 0..d.people.len() {
+        let seen = Set.new<str>()
+        let cleaned: Vec<str> = []
+        for e in d.people[i].emails {
+            let norm = normalize_email(e)
+            if !norm.is_empty() && !seen.contains(norm) {
+                let _ = seen.insert(norm.clone())
+                cleaned.push(move norm)
+            }
+        }
+        cleaned.sort()
+        d.people[i].emails = move cleaned
+    }
+
+    d.people.sort_by { (a: Person, b: Person) -> Ordering =>
+        let la = std.text.lower(a.name)
+        let lb = std.text.lower(b.name)
+        let c = std.text.cmp(la, lb)
+        if c != .Equal { c } else { std.text.cmp(a.name, b.name) }
+    }
+
+    // Re-insert emails map in sorted key order for deterministic JSON output.
+    let email_keys: Vec<str> = []
+    for k in d.emails.keys_view() {
+        email_keys.push(k.clone())
+    }
+    email_keys.sort()
+    let sorted_emails = Map.new<str, EmailMeta>()
+    for k in email_keys {
+        if d.emails.get_cloned(k) is .Some(meta) {
+            sorted_emails.insert(k.clone(), move meta)
+        }
+    }
+    d.emails = move sorted_emails
+
+    d.findings.sort_by { (a: Finding, b: Finding) -> Ordering =>
+        let c1 = std.text.cmp(a.email, b.email)
+        if c1 != .Equal { return c1 }
+        let c2 = std.text.cmp(a.kind.as_str(), b.kind.as_str())
+        if c2 != .Equal { return c2 }
+        let c3 = std.text.cmp(a.external_id, b.external_id)
+        if c3 != .Equal { return c3 }
+        std.text.cmp(a.id, b.id)
+    }
+}
+
+pub fn normalize_email(raw: str) -> str {
+    std.text.lower(raw.trim())
+}
+
+pub fn validate_email(raw: str) -> str fails { StoreError } {
+    let email = normalize_email(raw)
+    if email.is_empty() {
+        fail StoreError { message: "email address cannot be empty" }
+    }
+    for i in 0..email.len() {
+        let b = email.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            fail StoreError { message: "invalid email address \"$raw\": contains whitespace" }
+        }
+    }
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail StoreError { message: "invalid email address \"$raw\"" }
+    }
+    let domain = parts[1].clone()
+    if !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") {
+        fail StoreError { message: "invalid email domain in \"$raw\"" }
+    }
+    email
+}
+
+priv fn finding_hash_hex(email: str, kind: FindingKind, external_id: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(normalize_email(email))
+    buf.push_byte(0u8)
+    buf.push_str(kind.as_str())
+    buf.push_byte(0u8)
+    buf.push_str(external_id)
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn compute_finding_id(email: str, kind: FindingKind, external_id: str) -> str {
+    let full = finding_hash_hex(email, kind, external_id)
+    full[0..8].clone()
+}
+
+pub fn Finding.is_acknowledged(f: Finding) -> bool {
+    if f.acknowledged_at is .Some(ts) {
+        !ts.trim().is_empty()
+    } else {
+        false
+    }
+}
+
+pub fn Finding.display_name(f: Finding) -> str {
+    match f.kind {
+        .Breach => {
+            if f.breach is .Some(b) {
+                if !b.title.is_empty() {
+                    return b.title.clone()
+                }
+            }
+        }
+        .Paste => {
+            if f.paste is .Some(p) {
+                if !p.title.is_empty() {
+                    return "${p.source}:${p.id} (${p.title})"
+                }
+                return "${p.source}:${p.id}"
+            }
+        }
+        .StealerLog => {
+            if f.stealer_log is .Some(s) {
+                if !s.domain.is_empty() {
+                    return s.domain.clone()
+                }
+            }
+        }
+    }
+    f.external_id.clone()
+}
+
+pub fn Data.find_person_index(d: Data, name: str) -> Option<u64> {
+    let needle = std.text.lower(name.trim())
+    for i in 0..d.people.len() {
+        if std.text.lower(d.people[i].name) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Data.add_person(mut d: Data, name: str, emails: [str]) fails { StoreError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        fail StoreError { message: "person name cannot be empty" }
+    }
+    if d.find_person_index(trimmed).is_some() {
+        fail StoreError { message: "person \"$trimmed\" already exists" }
+    }
+    let valid_emails: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in emails {
+        let em = validate_email(raw)?
+        if !seen.contains(em) {
+            let _ = seen.insert(em.clone())
+            valid_emails.push(move em)
+        }
+    }
+    valid_emails.sort()
+    d.people.push(Person { name: trimmed, emails: move valid_emails })
+    d.normalize()
+}
+
+pub fn Data.rename_person(mut d: Data, old_name: str, new_name: str) fails { StoreError } {
+    let .Some(idx) = d.find_person_index(old_name) else {
+        fail StoreError { message: "person \"$old_name\" not found" }
+    }
+    let trimmed = new_name.trim()
+    if trimmed.is_empty() {
+        fail StoreError { message: "new name cannot be empty" }
+    }
+    if d.find_person_index(trimmed) is .Some(other) {
+        if other != idx {
+            fail StoreError { message: "person \"$trimmed\" already exists" }
+        }
+    }
+    d.people[idx].name = trimmed
+    d.normalize()
+}
+
+pub fn Data.remove_person(mut d: Data, name: str, purge_orphaned_findings: bool) fails { StoreError } {
+    let .Some(idx) = d.find_person_index(name) else {
+        fail StoreError { message: "person \"$name\" not found" }
+    }
+    let remaining: Vec<Person> = []
+    for i in 0..d.people.len() {
+        if i != idx {
+            remaining.push(d.people[i].clone())
+        }
+    }
+    d.people = move remaining
+
+    if purge_orphaned_findings {
+        d.purge_orphans()
+    }
+    d.normalize()
+}
+
+priv fn Data.purge_orphans(mut d: Data) {
+    let tracked = Set.new<str>()
+    for em in d.all_tracked_emails() {
+        let _ = tracked.insert(em.clone())
+    }
+    let kept: Vec<Finding> = []
+    for f in d.findings {
+        if tracked.contains(f.email) {
+            kept.push(f.clone())
+        }
+    }
+    d.findings = move kept
+
+    let kept_emails = Map.new<str, EmailMeta>()
+    for k in d.emails.keys_view() {
+        if tracked.contains(k) {
+            if d.emails.get_cloned(k) is .Some(meta) {
+                kept_emails.insert(k.clone(), move meta)
+            }
+        }
+    }
+    d.emails = move kept_emails
+}
+
+pub fn Data.add_emails(mut d: Data, person_name: str, raw_emails: [str]) -> Vec<str> fails { StoreError } {
+    let .Some(idx) = d.find_person_index(person_name) else {
+        fail StoreError { message: "person \"$person_name\" not found" }
+    }
+    if raw_emails.len == 0 {
+        fail StoreError { message: "at least one email address is required" }
+    }
+
+    let existing = Set.new<str>()
+    for em in d.people[idx].emails {
+        let _ = existing.insert(normalize_email(em))
+    }
+
+    let added: Vec<str> = []
+    for raw in raw_emails {
+        let em = validate_email(raw)?
+        if existing.contains(em) {
+            continue
+        }
+        let _ = existing.insert(em.clone())
+        d.people[idx].emails.push(em.clone())
+        added.push(move em)
+    }
+    d.normalize()
+    added
+}
+
+pub fn Data.remove_emails(
+    mut d: Data,
+    person_name: str,
+    purge_orphaned_findings: bool,
+    raw_emails: [str],
+) -> Vec<str> fails { StoreError } {
+    let .Some(idx) = d.find_person_index(person_name) else {
+        fail StoreError { message: "person \"$person_name\" not found" }
+    }
+    if raw_emails.len == 0 {
+        fail StoreError { message: "at least one email address is required" }
+    }
+
+    let to_remove = Set.new<str>()
+    for raw in raw_emails {
+        let _ = to_remove.insert(normalize_email(raw))
+    }
+
+    let removed: Vec<str> = []
+    let kept: Vec<str> = []
+    for em in d.people[idx].emails {
+        let norm = normalize_email(em)
+        if to_remove.contains(norm) {
+            removed.push(move norm)
+        } else {
+            kept.push(move norm)
+        }
+    }
+    d.people[idx].emails = move kept
+
+    if purge_orphaned_findings && !removed.is_empty() {
+        d.purge_orphans()
+    }
+    d.normalize()
+    removed
+}
+
+pub fn Data.all_tracked_emails(d: Data) -> Vec<str> {
+    let seen = Set.new<str>()
+    for p in d.people {
+        for em in p.emails {
+            let norm = normalize_email(em)
+            if !norm.is_empty() {
+                let _ = seen.insert(move norm)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for em in seen.items_view() {
+        out.push(em.clone())
+    }
+    out.sort()
+    out
+}
+
+pub fn Data.people_for_email(d: Data, email: str) -> Vec<str> {
+    let target = normalize_email(email)
+    let names: Vec<str> = []
+    for p in d.people {
+        let matched = for em in p.emails {
+            if normalize_email(em) == target {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            names.push(p.name.clone())
+        }
+    }
+    names
+}
+
+pub fn Data.set_email_checked(
+    mut d: Data,
+    email: str,
+    checked_at: std.time.Timestamp,
+    check_err: str,
+    stealer_note: str,
+) {
+    let norm = normalize_email(email)
+    let meta = d.emails.get_cloned(norm) ?? EmailMeta {}
+    if check_err.is_empty() {
+        meta.last_checked_at = .Some(std.time.format_rfc3339(checked_at))
+        meta.last_error = ""
+    } else {
+        meta.last_error = check_err.clone()
+    }
+    if !stealer_note.is_empty() {
+        meta.stealer_log_note = stealer_note.clone()
+    } else if check_err.is_empty() {
+        meta.stealer_log_note = ""
+    }
+    d.emails.insert(move norm, move meta)
+}
+
+/// Inserts or updates a finding keyed by `(email, kind, external_id)`.
+/// Existing `first_seen_at`, `acknowledged_at`, and `ack_note` are preserved on update.
+pub fn Data.upsert_finding(
+    mut d: Data,
+    move incoming: Finding,
+    now: std.time.Timestamp,
+) -> (bool, str) {
+    let email_norm = normalize_email(incoming.email)
+    let now_rfc = std.time.format_rfc3339(now)
+
+    for i in 0..d.findings.len() {
+        if d.findings[i].email == email_norm
+            && d.findings[i].kind == incoming.kind
+            && d.findings[i].external_id == incoming.external_id
+        {
+            d.findings[i].last_seen_at = now_rfc
+            if incoming.breach.is_some() {
+                d.findings[i].breach = move incoming.breach
+            }
+            if incoming.paste.is_some() {
+                d.findings[i].paste = move incoming.paste
+            }
+            if incoming.stealer_log.is_some() {
+                d.findings[i].stealer_log = move incoming.stealer_log
+            }
+            return (false, d.findings[i].id.clone())
+        }
+    }
+
+    let id = d.allocate_id(email_norm, incoming.kind, incoming.external_id)
+    let created = Finding {
+        id: id.clone(),
+        email: move email_norm,
+        kind: incoming.kind,
+        external_id: move incoming.external_id,
+        first_seen_at: now_rfc.clone(),
+        last_seen_at: move now_rfc,
+        acknowledged_at: move incoming.acknowledged_at,
+        ack_note: move incoming.ack_note,
+        breach: move incoming.breach,
+        paste: move incoming.paste,
+        stealer_log: move incoming.stealer_log,
+    }
+    d.findings.push(move created)
+    (true, id)
+}
+
+priv fn Data.allocate_id(d: Data, email: str, kind: FindingKind, external_id: str) -> str {
+    let full_hex = finding_hash_hex(email, kind, external_id)
+    let length: u64 = 8
+    while length <= full_hex.len() {
+        let candidate = full_hex[0..length].clone()
+        let collision = for f in d.findings {
+            if f.id == candidate {
+                break true
+            }
+        } else {
+            false
+        }
+        if !collision {
+            return candidate
+        }
+        length += 2
+    }
+    full_hex
+}
+
+pub fn Data.resolve_finding_index(d: Data, prefix: str) -> u64 fails { StoreError } {
+    let needle = std.text.lower(prefix.trim())
+    if needle.is_empty() {
+        fail StoreError { message: "finding ID cannot be empty" }
+    }
+
+    let matches: Vec<u64> = []
+    for i in 0..d.findings.len() {
+        let fid = std.text.lower(d.findings[i].id)
+        if fid == needle {
+            return i
+        }
+        if needle.len() >= 4 && fid.starts_with(needle) {
+            matches.push(i)
+        }
+    }
+
+    if matches.len() == 1 {
+        return matches[0]
+    }
+    if matches.len() > 1 {
+        let ids: Vec<str> = []
+        for idx in matches {
+            ids.push(d.findings[idx].id.clone())
+        }
+        let joined = std.text.join(ids, ", ")
+        fail StoreError { message: "ambiguous finding ID prefix \"$prefix\" (matches: $joined)" }
+    }
+    fail StoreError { message: "finding \"$prefix\" not found" }
+}
+
+pub fn Data.acknowledge(
+    mut d: Data,
+    id_prefix: str,
+    note: str,
+    now: std.time.Timestamp,
+) -> (Finding, bool) fails { StoreError } {
+    let idx = d.resolve_finding_index(id_prefix)?
+    let already_acked = d.findings[idx].is_acknowledged()
+    if !already_acked {
+        d.findings[idx].acknowledged_at = .Some(std.time.format_rfc3339(now))
+    }
+    let trimmed_note = note.trim()
+    if !trimmed_note.is_empty() {
+        d.findings[idx].ack_note = trimmed_note
+    }
+    (d.findings[idx].clone(), !already_acked)
+}
+
+pub fn Data.unacknowledge(mut d: Data, id_prefix: str) -> (Finding, bool) fails { StoreError } {
+    let idx = d.resolve_finding_index(id_prefix)?
+    if !d.findings[idx].is_acknowledged() {
+        return (d.findings[idx].clone(), false)
+    }
+    d.findings[idx].acknowledged_at = .None
+    d.findings[idx].ack_note = ""
+    (d.findings[idx].clone(), true)
+}

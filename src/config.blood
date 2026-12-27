@@ -1,0 +1,243 @@
+namespace hibp.config
+
+pub const ENV_API_KEY: str = "HIBP_API_KEY"
+pub const ENV_DATA_FILE: str = "HIBP_DATA_FILE"
+pub const ENV_CONFIG_FILE: str = "HIBP_CONFIG_FILE"
+pub const ENV_BASE_URL: str = "HIBP_API_BASE_URL"
+
+pub const DEFAULT_DATA_FILE_NAME: str = "hibp-data.json"
+pub const DEFAULT_API_BASE_URL: str = "https://haveibeenpwned.com/api/v3"
+
+@derive(std.Eq)
+pub struct ConfigError {
+    pub message: str,
+}
+
+impl std.Show for ConfigError {
+    fn show(e: ConfigError, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Config {
+    @std.Json(omit_empty: true)
+    pub api_key: str = "",
+    @std.Json(omit_empty: true)
+    pub data_file: str = "",
+    @std.Json(omit_empty: true)
+    pub api_base_url: str = "",
+    pub exclude_unverified: bool = false,
+    pub exclude_spam: bool = false,
+    pub exclude_retired: bool = false,
+    pub exclude_pastes: bool = false,
+    pub exclude_stealer_logs: bool = false,
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } fails { ConfigError } {
+    if std.sys.Env.var(ENV_CONFIG_FILE) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return expand_path(trimmed)
+        }
+    }
+    let .Some(dir) = std.sys.config_dir() else {
+        fail ConfigError { message: "resolve user config directory: could not determine config directory" }
+    }
+    std.path.join(std.path.join(dir, "hibp"), "config.json")
+}
+
+pub fn expand_path(raw: str) -> str needs { std.sys.Env } {
+    let p = raw.trim()
+    if p.is_empty() {
+        return ""
+    }
+    if p == "~" || p.starts_with("~/") || p.starts_with("~\\") {
+        if std.sys.home_dir() is .Some(home) {
+            if p == "~" {
+                return home
+            }
+            let rest = p[2..p.len()].clone()
+            return std.path.join(home, rest)
+        }
+    }
+    std.path.normalize(p)
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Config.default(),
+        std.sys.IoError { kind, path: p } => fail ConfigError { message: "read config $path: $kind ($p)" },
+        std.Malformed { .. } => fail ConfigError { message: "read config $path: invalid UTF-8" },
+    }
+    if raw.trim().is_empty() {
+        return Config.default()
+    }
+    try {
+        std.json.decode<Config>(raw)?
+    } catch {
+        e => fail ConfigError { message: "parse config $path: ${e.format()}" }
+    }
+}
+
+pub fn Config.save(c: Config, path: str) needs { std.sys.Fs } fails { ConfigError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() && dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail ConfigError { message: "create config directory $dir: $e" }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into<Config>(c, std.json.PrettyOptions { indent: 2 }, mut out)
+    out.push_byte('\n')
+
+    try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+    } catch {
+        e => fail ConfigError { message: "write config $path: $e" }
+    }
+}
+
+pub fn Config.resolve_api_key(c: Config, flag_val: str) -> (str, str) needs { std.sys.Env } {
+    let fv = flag_val.trim()
+    if !fv.is_empty() {
+        return (fv, "flag")
+    }
+    if std.sys.Env.var(ENV_API_KEY) is .Some(ev) {
+        let trimmed = ev.trim()
+        if !trimmed.is_empty() {
+            return (trimmed, "env ($ENV_API_KEY)")
+        }
+    }
+    let cv = c.api_key.trim()
+    if !cv.is_empty() {
+        return (cv, "config")
+    }
+    ("", "unset")
+}
+
+pub fn Config.resolve_data_file(c: Config, flag_val: str) -> (str, str) needs { std.sys.Env } {
+    let fv = flag_val.trim()
+    if !fv.is_empty() {
+        return (expand_path(fv), "flag")
+    }
+    if std.sys.Env.var(ENV_DATA_FILE) is .Some(ev) {
+        let trimmed = ev.trim()
+        if !trimmed.is_empty() {
+            return (expand_path(trimmed), "env ($ENV_DATA_FILE)")
+        }
+    }
+    let cv = c.data_file.trim()
+    if !cv.is_empty() {
+        return (expand_path(cv), "config")
+    }
+    (DEFAULT_DATA_FILE_NAME, "default (current directory)")
+}
+
+pub fn Config.resolve_api_base_url(c: Config) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_BASE_URL) is .Some(ev) {
+        let trimmed = trim_trailing_slashes(ev.trim())
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let cv = trim_trailing_slashes(c.api_base_url.trim())
+    if !cv.is_empty() {
+        return cv
+    }
+    DEFAULT_API_BASE_URL
+}
+
+pub fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn parse_bool(raw: str) -> bool fails { ConfigError } {
+    let s = raw.trim()
+    if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" {
+        return true
+    }
+    if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" {
+        return false
+    }
+    fail ConfigError { message: "invalid boolean \"$raw\" (use true or false)" }
+}
+
+pub fn Config.set_key(mut c: Config, key: str, value: str) fails { ConfigError } {
+    let norm = std.text.lower(key.trim())
+    match norm {
+        "api-key" | "api_key" => c.api_key = value.trim()
+        "data-file" | "data_file" => c.data_file = value.trim()
+        "api-base-url" | "api_base_url" => c.api_base_url = value.trim()
+        "exclude-unverified" | "exclude_unverified" => {
+            c.exclude_unverified = parse_bool_for_key(key, value)?
+        }
+        "exclude-spam" | "exclude_spam" => {
+            c.exclude_spam = parse_bool_for_key(key, value)?
+        }
+        "exclude-retired" | "exclude_retired" => {
+            c.exclude_retired = parse_bool_for_key(key, value)?
+        }
+        "exclude-pastes" | "exclude_pastes" => {
+            c.exclude_pastes = parse_bool_for_key(key, value)?
+        }
+        "exclude-stealer-logs" | "exclude_stealer_logs" => {
+            c.exclude_stealer_logs = parse_bool_for_key(key, value)?
+        }
+        _ => fail ConfigError {
+            message: "unknown config key \"$key\" (valid keys: api-key, data-file, api-base-url, exclude-unverified, exclude-spam, exclude-retired, exclude-pastes, exclude-stealer-logs)"
+        }
+    }
+}
+
+priv fn parse_bool_for_key(key: str, value: str) -> bool fails { ConfigError } {
+    try {
+        parse_bool(value)?
+    } catch {
+        ConfigError { .. } => fail ConfigError {
+            message: "invalid boolean for $key: \"$value\" (use true or false)"
+        }
+    }
+}
+
+pub fn Config.unset_key(mut c: Config, key: str) fails { ConfigError } {
+    let norm = std.text.lower(key.trim())
+    match norm {
+        "api-key" | "api_key" => c.api_key = ""
+        "data-file" | "data_file" => c.data_file = ""
+        "api-base-url" | "api_base_url" => c.api_base_url = ""
+        "exclude-unverified" | "exclude_unverified" => c.exclude_unverified = false
+        "exclude-spam" | "exclude_spam" => c.exclude_spam = false
+        "exclude-retired" | "exclude_retired" => c.exclude_retired = false
+        "exclude-pastes" | "exclude_pastes" => c.exclude_pastes = false
+        "exclude-stealer-logs" | "exclude_stealer_logs" => c.exclude_stealer_logs = false
+        _ => fail ConfigError { message: "unknown config key \"$key\"" }
+    }
+}
+
+pub fn mask_secret(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return "(not set)"
+    }
+    if s.len() <= 8 {
+        return std.text.repeat("*", s.len())
+    }
+    let head = s[0..s.floor_char_boundary(4)]
+    let tail_start = s.floor_char_boundary(s.len() - 4)
+    let tail = s[tail_start..s.len()]
+    "$head...$tail"
+}

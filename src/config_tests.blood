@@ -1,0 +1,55 @@
+namespace hibp.config
+
+test "config load, save, and resolution precedence" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let cfg_path = "/tmp/hibp/config.json"
+
+        let cfg = load(cfg_path)?
+        assert cfg == Config.default()
+
+        cfg.set_key("api-key", "secret-1234567890")?
+        cfg.set_key("data-file", "/shared/hibp-data.json")?
+        cfg.set_key("exclude-spam", "true")?
+        cfg.save(cfg_path)?
+
+        let reloaded = load(cfg_path)?
+        assert reloaded.api_key == "secret-1234567890"
+        assert reloaded.data_file == "/shared/hibp-data.json"
+        assert reloaded.exclude_spam
+
+        // Precedence: flag > env > config
+        let (k0, src0) = reloaded.resolve_api_key("")
+        assert k0 == "secret-1234567890"
+        assert src0 == "config"
+
+        std.sys.Env.Test.set(ENV_API_KEY, "env-key")
+        let (k1, src1) = reloaded.resolve_api_key("")
+        assert k1 == "env-key"
+        assert src1 == "env (HIBP_API_KEY)"
+
+        let (k2, src2) = reloaded.resolve_api_key("flag-key")
+        assert k2 == "flag-key"
+        assert src2 == "flag"
+
+        assert mask_secret("1234567890abcdef") == "1234...cdef"
+        assert mask_secret("short") == "*****"
+        assert mask_secret("") == "(not set)"
+
+        reloaded.unset_key("exclude-spam")?
+        assert !reloaded.exclude_spam
+    }
+}
+
+test "config path expansion and base url trimming" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert expand_path("~/shared/hibp-data.json") == "/home/alice/shared/hibp-data.json"
+        assert expand_path("~") == "/home/alice"
+
+        let cfg = Config { api_base_url: "https://example.test/api/v3///" }
+        assert cfg.resolve_api_base_url() == "https://example.test/api/v3"
+
+        std.sys.Env.Test.set(ENV_BASE_URL, "https://override.test/v3/")
+        assert cfg.resolve_api_base_url() == "https://override.test/v3"
+    }
+}

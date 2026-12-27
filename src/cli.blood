@@ -1,0 +1,493 @@
+namespace hibp.cli
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_FINDINGS: u8 = 2
+
+@derive(std.Eq, std.Show)
+pub struct GlobalOpts {
+    pub data_file: str = "",
+    pub config_file: str = "",
+    pub api_key: str = "",
+    pub no_color: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct App {
+    pub version: str = "0.1.0",
+    /// Override minimum request spacing in ms (None uses subscription RPM / default).
+    pub min_interval_ms_override: Option<u64> = .None,
+}
+
+pub fn App.new(version: str) -> App {
+    App { version: version.clone() }
+}
+
+pub fn App.run(a: App, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, http.Client }
+{
+    let (global, rest) = try {
+        extract_global_flags(args)?
+    } catch {
+        FlagError { message } => {
+            write_err("Error: $message\n")
+            return EXIT_ERROR
+        }
+    }
+
+    if rest.is_empty() {
+        print_root_help()
+        return EXIT_OK
+    }
+
+    let cmd = std.text.lower(rest[0])
+    let cmd_args: Vec<str> = []
+    for i in 1..rest.len() {
+        cmd_args.push(rest[i].clone())
+    }
+
+    match cmd {
+        "help" | "-h" | "--help" => {
+            if !cmd_args.is_empty() {
+                print_command_help(cmd_args[0])
+            } else {
+                print_root_help()
+            }
+            EXIT_OK
+        }
+        "version" | "-v" | "--version" => {
+            write_out("hibp ${a.version}\n")
+            EXIT_OK
+        }
+        "check" => cmd_check(a, global, cmd_args.view_of())
+        "report" => cmd_report(a, global, cmd_args.view_of())
+        "ack" => cmd_ack(a, global, cmd_args.view_of())
+        "unack" => cmd_unack(a, global, cmd_args.view_of())
+        "status" => cmd_status(a, global, cmd_args.view_of())
+        "person" | "people" => cmd_person(a, global, cmd_args.view_of())
+        "email" | "emails" => cmd_email(a, global, cmd_args.view_of())
+        "config" => cmd_config(a, global, cmd_args.view_of())
+        _ => {
+            write_err("Unknown command \"${rest[0]}\". Run 'hibp help' for usage.\n")
+            EXIT_ERROR
+        }
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = s
+    let _ = try std.sys.Stdio.write_out(bytes)
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    let bytes: [u8] = s
+    let _ = try std.sys.Stdio.write_err_bytes(bytes)
+}
+
+priv fn use_color(no_color_flag: bool) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if no_color_flag {
+        return false
+    }
+    if std.sys.Env.var("NO_COLOR").is_some() {
+        return false
+    }
+    if std.sys.Env.var("TERM") is .Some(term) {
+        if std.text.eq_ignore_ascii_case(term, "dumb") {
+            return false
+        }
+    }
+    std.sys.Stdio.is_tty(1i32)
+}
+
+priv fn load_config(global: GlobalOpts) -> (hibp.config.Config, str)
+    needs { std.sys.Fs, std.sys.Env }
+    fails { hibp.config.ConfigError }
+{
+    let cfg_path = if !global.config_file.trim().is_empty() {
+        hibp.config.expand_path(global.config_file)
+    } else {
+        hibp.config.default_config_path()?
+    }
+    let cfg = hibp.config.load(cfg_path)?
+    (cfg, cfg_path)
+}
+
+priv fn new_hibp_client(a: App, api_key: str, base_url: str) -> hibp.api.Client {
+    let c = hibp.api.Client.new(api_key)
+        .with_base_url(base_url)
+        .with_user_agent("hibp-cli/${a.version}")
+    if a.min_interval_ms_override is .Some(ms) {
+        c = c.with_min_interval_ms(ms)
+    }
+    c
+}
+
+priv fn format_local_datetime(rfc3339: str) -> str needs { std.sys.Clock } {
+    let ts = try {
+        std.time.parse_rfc3339(rfc3339)?
+    } catch {
+        std.Malformed { .. } => return rfc3339.clone()
+    }
+    let dt = try {
+        std.time.local(ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(ts)
+    }
+    let out = ""
+    std.time.push_civil(mut out, dt, "%Y-%m-%d %H:%M")
+    out
+}
+
+/// Aligns tab-separated table rows with 2 spaces between columns (like Go's `text/tabwriter`).
+priv fn format_table(rows: [Vec<str>]) -> str {
+    let max_cols: u64 = 0
+    for row in rows {
+        if row.len() > max_cols {
+            max_cols = row.len()
+        }
+    }
+    let widths = Vec.filled<u64>(max_cols, 0)
+    for row in rows {
+        if row.len() < 2 {
+            continue
+        }
+        // Only columns followed by another column contribute to alignment width.
+        for c in 0..(row.len() - 1) {
+            if row[c].len() > widths[c] {
+                widths[c] = row[c].len()
+            }
+        }
+    }
+
+    let out = std.text.Builder.new()
+    for row in rows {
+        for c in 0..row.len() {
+            out.push_str(row[c])
+            if c + 1 < row.len() {
+                let pad = (widths[c] - row[c].len()) + 2
+                for _ in 0..pad {
+                    out.push_str(" ")
+                }
+            }
+        }
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+@derive(std.Eq)
+priv struct FlagError {
+    message: str,
+}
+
+impl std.Show for FlagError {
+    fn show(e: FlagError, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+/// Pulls global flags from anywhere in `args` while preserving command-specific flags
+/// and positional arguments.
+pub fn extract_global_flags(args: [str]) -> (GlobalOpts, Vec<str>) fails { FlagError } {
+    let g = GlobalOpts {}
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--" {
+            while i < args.len {
+                rest.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if arg == "--no-color" {
+            g.no_color = true
+        } else if arg == "--data" {
+            if i + 1 >= args.len {
+                fail FlagError { message: "--data requires a file path" }
+            }
+            i += 1
+            g.data_file = args[i].clone()
+        } else if arg.starts_with("--data=") {
+            g.data_file = arg[7..arg.len()].clone()
+        } else if arg == "--config" {
+            if i + 1 >= args.len {
+                fail FlagError { message: "--config requires a file path" }
+            }
+            i += 1
+            g.config_file = args[i].clone()
+        } else if arg.starts_with("--config=") {
+            g.config_file = arg[9..arg.len()].clone()
+        } else if arg == "--api-key" {
+            if i + 1 >= args.len {
+                fail FlagError { message: "--api-key requires a value" }
+            }
+            i += 1
+            g.api_key = args[i].clone()
+        } else if arg.starts_with("--api-key=") {
+            g.api_key = arg[10..arg.len()].clone()
+        } else {
+            rest.push(arg.clone())
+        }
+        i += 1
+    }
+    (g, rest)
+}
+
+@derive(Copy, std.Eq)
+priv enum FlagKind {
+    Bool,
+    Str,
+}
+
+priv struct FlagDef {
+    name: str,
+    kind: FlagKind,
+}
+
+priv struct ParsedFlags {
+    bools: Map<str, bool>,
+    strs: Map<str, str>,
+    pos: Vec<str>,
+}
+
+priv fn flag_bool(p: ParsedFlags, name: str, fallback: bool) -> bool {
+    p.bools.get_cloned(name) ?? fallback
+}
+
+priv fn flag_str(p: ParsedFlags, name: str, fallback: str) -> str {
+    p.strs.get_cloned(name) ?? fallback.clone()
+}
+
+/// Parses flags that may appear before or after positional arguments (matching Go's
+/// `parseFlagsPermissive`), accepting `-name`, `--name`, `--name=value`, and `--`.
+priv fn parse_flags_permissive(defs: [FlagDef], args: [str]) -> ParsedFlags fails { FlagError } {
+    let bools = Map.new<str, bool>()
+    let strs = Map.new<str, str>()
+    let pos: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--" {
+            i += 1
+            while i < args.len {
+                pos.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            pos.push(arg.clone())
+            i += 1
+            continue
+        }
+
+        let stripped = if arg.starts_with("--") {
+            arg[2..arg.len()].clone()
+        } else {
+            arg[1..arg.len()].clone()
+        }
+
+        let eq_pos = try { stripped.find("=")? } catch { std.NotFound { .. } => std.u64.MAX }
+        let has_eq = eq_pos != std.u64.MAX
+        let eq_idx: u64 = if has_eq { eq_pos } else { 0 }
+
+        let flag_name = if has_eq { stripped[0..eq_idx].clone() } else { stripped.clone() }
+        let inline_val = if has_eq { stripped[(eq_idx + 1)..stripped.len()].clone() } else { "" }
+
+        let found_kind: Option<FlagKind> = .None
+        for d in defs {
+            if d.name == flag_name {
+                found_kind = .Some(d.kind)
+                break
+            }
+        }
+
+        let .Some(kind) = found_kind else {
+            fail FlagError { message: "flag provided but not defined: -$flag_name" }
+        }
+
+        match kind {
+            .Bool => {
+                if has_eq {
+                    let b = try {
+                        hibp.config.parse_bool(inline_val)?
+                    } catch {
+                        hibp.config.ConfigError { .. } => fail FlagError {
+                            message: "invalid boolean value \"$inline_val\" for -$flag_name"
+                        }
+                    }
+                    bools.insert(move flag_name, b)
+                } else {
+                    bools.insert(move flag_name, true)
+                }
+            }
+            .Str => {
+                if has_eq {
+                    strs.insert(move flag_name, move inline_val)
+                } else {
+                    if i + 1 >= args.len {
+                        fail FlagError { message: "flag needs an argument: -$flag_name" }
+                    }
+                    i += 1
+                    strs.insert(move flag_name, args[i].clone())
+                }
+            }
+        }
+        i += 1
+    }
+
+    ParsedFlags {
+        bools: move bools,
+        strs: move strs,
+        pos: move pos,
+    }
+}
+
+priv fn print_root_help() needs { std.sys.Stdio } {
+    write_out(r#"hibp - Cross-platform Have I Been Pwned breach tracker
+
+Usage:
+  hibp <command> [subcommand] [flags]
+
+Core commands:
+  check       Query HIBP API (breaches, pastes, stealer logs) and print report
+  report      Display report of unacknowledged findings from stored data
+  ack         Acknowledge findings (by ID, by filter, or interactively)
+  unack       Mark acknowledged findings as unacknowledged again
+  status      Show tracked people/email summary and optional subscription status
+
+Management commands:
+  person      Manage people (add, remove, rename, list)
+  email       Manage email addresses for people (add, remove, list)
+  config      View or change local configuration (api-key, data-file, filters)
+  version     Print version information
+  help        Show help for a command
+
+Global flags:
+  --data <path>      Path to shared data file (overrides HIBP_DATA_FILE and config)
+  --config <path>    Path to config file (overrides HIBP_CONFIG_FILE)
+  --api-key <key>    HIBP API key (overrides HIBP_API_KEY and config)
+  --no-color         Disable colored terminal output
+
+Quick start:
+  hibp config set data-file /path/to/shared-drive/hibp-data.json
+  hibp config set api-key YOUR_HIBP_API_KEY   # or export HIBP_API_KEY=...
+  hibp person add "Alice" alice@example.com alice@work.com
+  hibp check
+  hibp ack
+
+Run 'hibp help <command>' for details on any command.
+"#)
+}
+
+priv fn print_command_help(cmd: str) needs { std.sys.Stdio } {
+    match std.text.lower(cmd) {
+        "check" => write_out(r#"Usage: hibp check [flags]
+
+Queries the Have I Been Pwned API v3 for all tracked email addresses
+(breaches, pastes, and stealer logs when supported by your subscription),
+saves findings to the shared data file, and prints a report grouped by person
+containing all unacknowledged items.
+
+Flags:
+  --person <name>         Only check and report emails for this person
+  --email <addr>          Only check and report this specific email address
+  --format text|json      Output format (default: text)
+  --details               Include full breach descriptions in text output
+  --compact               One-line-per-finding text output
+  -q, --quiet             Print nothing unless there are unacknowledged findings (cron-friendly)
+  --fail-on-findings      Exit with status code 2 when unacknowledged findings exist
+  --verbose               Print per-email progress to stderr
+  --exclude-unverified    Exclude unverified breaches from the report
+  --exclude-spam          Exclude spam lists from the report
+  --exclude-retired       Exclude retired breaches from the report
+  --exclude-pastes        Exclude pastes from check and report
+  --exclude-stealer-logs  Exclude stealer logs from check and report
+"#)
+        "report" => write_out(r#"Usage: hibp report [flags]
+
+Prints a report from the stored data file without querying the HIBP API.
+
+Flags:
+  --person <name>         Filter report to one person
+  --email <addr>          Filter report to one email address
+  --all                   Include both unacknowledged and acknowledged findings
+  --acknowledged          Show only acknowledged findings
+  --format text|json      Output format (default: text)
+  --details               Include full breach descriptions in text output
+  --compact               One-line-per-finding text output
+  -q, --quiet             Print nothing unless there are matching findings
+  --fail-on-findings      Exit with status code 2 when matching findings exist
+  --exclude-unverified    Exclude unverified breaches
+  --exclude-spam          Exclude spam lists
+  --exclude-retired       Exclude retired breaches
+  --exclude-pastes        Exclude pastes
+  --exclude-stealer-logs  Exclude stealer logs
+"#)
+        "ack" => write_out(r#"Usage: hibp ack [id...] [flags]
+
+Acknowledges one or more findings so they no longer appear in reports.
+If called with no IDs and no filter flags, starts an interactive review.
+
+Examples:
+  hibp ack                              Interactive review of unacknowledged items
+  hibp ack a3f91c2b 7d20e41a            Acknowledge specific items (4+ char prefix OK)
+  hibp ack a3f9 --note "Changed pw"     Acknowledge with a note
+  hibp ack --person "Alice"             Acknowledge all unacknowledged items for Alice
+  hibp ack --email alice@example.com    Acknowledge all items for one email
+  hibp ack --all --note "Baseline"      Acknowledge all unacknowledged items
+
+Flags:
+  --note <text>           Optional note recorded with the acknowledgment
+  --person <name>         Acknowledge all unacknowledged items for this person
+  --email <addr>          Acknowledge all unacknowledged items for this email
+  --kind <kind>           Restrict filter to: breach, paste, or stealer_log
+  --all                   Acknowledge all unacknowledged items
+  -i, --interactive       Force interactive review mode
+  --details               Show full breach descriptions automatically in interactive mode
+                          (you can also press 'd' on any item during interactive review)
+"#)
+        "unack" => write_out(r#"Usage: hibp unack <id...>
+
+Marks one or more previously acknowledged findings as unacknowledged again.
+"#)
+        "person" | "people" => write_out(r#"Usage:
+  hibp person add <name> [email...]     Add a person with optional email addresses
+  hibp person remove <name> [--purge]   Remove a person (--purge also deletes orphaned findings)
+  hibp person rename <old> <new>        Rename a person
+  hibp person list                      List all people and their email addresses
+"#)
+        "email" | "emails" => write_out(r#"Usage:
+  hibp email add <person> <email...>              Add email address(es) to a person
+  hibp email remove <person> <email...> [--purge] Remove email address(es) from a person
+  hibp email list [person]                        List tracked email addresses
+"#)
+        "config" => write_out(r#"Usage:
+  hibp config show [--reveal]      Show active configuration and file paths
+  hibp config set <key> <value>    Set a local configuration value
+  hibp config unset <key>          Clear a local configuration value
+
+Valid keys:
+  api-key               HIBP paid API key (stored locally with 0600 permissions)
+  data-file             Path to shared JSON data file (e.g. on a shared drive)
+  api-base-url          Override HIBP API base URL
+  exclude-unverified    true|false (default: false)
+  exclude-spam          true|false (default: false)
+  exclude-retired       true|false (default: false)
+  exclude-pastes        true|false (default: false)
+  exclude-stealer-logs  true|false (default: false)
+"#)
+        "status" => write_out(r#"Usage: hibp status [--subscription]
+
+Shows data file location, tracked people/emails, unacknowledged finding counts,
+and (with --subscription) live HIBP API subscription details and rate limits.
+"#)
+        _ => {
+            write_out("No help topic for \"$cmd\".\n\n")
+            print_root_help()
+        }
+    }
+}

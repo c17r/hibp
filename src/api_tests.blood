@@ -1,0 +1,163 @@
+namespace hibp.api
+
+priv fn release_u64_mutex(move s: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn release_waits_mutex(move s: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Test wrapper that returns HTTP 429 with `Retry-After: 2` on the first call to
+/// `/breachedaccount/alice%40example.com`, then delegates subsequent calls to the underlying stub.
+priv layer RetryOnce429: http.Client needs { http.Client, http.ClientStubCtrl } {
+    let attempts: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer release_u64_mutex(move attempts)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.contains("/breachedaccount/alice") {
+            let n = std.sync.Shared.with_mutex<u64, u64>(attempts) { mut c =>
+                c += 1
+                c
+            }
+            if n == 1 {
+                // Temporarily swap route for this path to 429 with Retry-After: 2
+                let hdrs = http.ClientHeaders.new()
+                let _ = try hdrs.set("Retry-After", "2")
+                let body_429 = std.bytes.of_str(r#"{"message":"Rate limit is exceeded."}"#)
+                let first_req = http.ClientRequest.get("https://hibp.test/retry-429-once")
+                http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                    .Get,
+                    .Exact { path: "/retry-429-once" },
+                    429u16,
+                    move hdrs,
+                    move body_429,
+                ))
+                return http.Client.open(first_req)?
+            }
+        }
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+priv layer RecordWaits(move waits: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): RateWaitObserver {
+    defer release_waits_mutex(move waits)
+    fn on_rate_wait(wait_ms: u64, _attempt: u64) {
+        std.sync.Shared.with_mutex<Vec<u64>, ()>(waits) { mut xs =>
+            xs.push(wait_ms)
+        }
+    }
+}
+
+test "client endpoints, headers, query params, and 429 retry" {
+    let waited = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex(move waited)
+    let waited_share = waited.share()
+
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        RetryOnce429,
+        RecordWaits(move waited_share),
+    } {
+        http.ClientStubCtrl.on_get(
+            "/subscription/status",
+            200u16,
+            r#"{"SubscriptionName":"Pro 1","Rpm":50,"IncludesStealerLogs":true}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/breachedaccount/alice%40example.com",
+            200u16,
+            r#"[{"Name":"Adobe","Title":"Adobe","BreachDate":"2013-10-04","IsVerified":true,"DataClasses":["Email addresses","Passwords"]}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/pasteaccount/alice%40example.com",
+            200u16,
+            r#"[{"Source":"Pastebin","Id":"8Q0BvKD8","Title":"Dump","Date":"2014-03-04T19:14:54Z","EmailCount":139}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/stealerlogsbyemail/alice%40example.com",
+            200u16,
+            r#"["netflix.com","spotify.com"]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/stealerlogsbyemail/unverified%40gmail.com",
+            403u16,
+            r#"{"message":"Domain not verified"}"#,
+        )
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404u16 }))
+
+        let client = Client.new("test-key")
+            .with_base_url("https://hibp.test")
+            .with_min_interval_ms(0)
+
+        let sub = client.subscription_status()?
+        assert sub.subscription_name == "Pro 1"
+        assert sub.rpm == 50
+        assert sub.includes_stealer_logs
+
+        let breaches = client.breaches_for_account("alice@example.com")?
+        assert breaches.len() == 1
+        assert breaches[0].name == "Adobe"
+
+        // Verify 429 waited Retry-After (2s) + 1s = 3000ms
+        let recorded_waits = std.sync.Shared.with_mutex<Vec<u64>, Vec<u64>>(waited) { xs => xs.clone() }
+        assert recorded_waits.len() == 1
+        assert recorded_waits[0] == 3_000
+
+        let pastes = client.pastes_for_account("alice@example.com")?
+        assert pastes.len() == 1
+        assert pastes[0].id == "8Q0BvKD8"
+
+        let logs = client.stealer_logs_for_email("alice@example.com")?
+        assert logs.len() == 2
+        assert logs[0] == "netflix.com"
+
+        // 403 on stealer logs returns ApiError.StealerLogsUnavailable
+        let unavailable = try {
+            let _ = client.stealer_logs_for_email("unverified@gmail.com")?
+            false
+        } catch {
+            ApiError.StealerLogsUnavailable { .. } => true
+            ApiError.HttpStatus { .. } | ApiError.Transport { .. } | ApiError.Decode { .. } => false
+        }
+        assert unavailable
+
+        // 404 returns empty Vec without error
+        let none = client.breaches_for_account("clean@example.com")?
+        assert none.is_empty()
+
+        // Check headers and query params sent on real requests
+        let reqs = http.ClientStubCtrl.requests()
+        let saw_breach_req = false
+        for r in reqs {
+            if r.url.contains("/breachedaccount/alice") {
+                saw_breach_req = true
+                assert r.url.contains("truncateResponse=false")
+                assert r.url.contains("includeUnverified=true")
+                assert r.headers.get("hibp-api-key") == .Some("test-key")
+                assert r.headers.get("user-agent") == .Some(DEFAULT_USER_AGENT)
+            }
+        }
+        assert saw_breach_req
+    }
+}
+
+test "interval_for_rpm spacing" {
+    assert interval_for_rpm(10) == 6_200
+    assert interval_for_rpm(0) == 6_200
+    assert interval_for_rpm(100) == 800
+    assert interval_for_rpm(300) == 250
+}

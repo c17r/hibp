@@ -3,3 +3,4 @@
 /dist/
 hibp-data.json
 .hibp-*.tmp
+.blood/

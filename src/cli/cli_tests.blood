@@ -1,0 +1,256 @@
+namespace hibp.cli
+
+priv fn run_cli(
+    cfg_file: str,
+    data_file: str,
+    stdin_text: str,
+    cmd_args: [str],
+) -> (u8, str, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, http.Client }
+{
+    let app = App {
+        version: "test",
+        min_interval_ms_override: .Some(0),
+    }
+    let full_args: Vec<str> = ["--config", cfg_file.clone(), "--data", data_file.clone()]
+    for a in cmd_args {
+        full_args.push(a.clone())
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        if !stdin_text.is_empty() {
+            std.sys.Stdio.Capture.feed_text(stdin_text)
+        }
+        let code = app.run(full_args.view_of())
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        (code, out, err)
+    }
+}
+
+test "end-to-end CLI flow" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Signals.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        // Set deterministic clock to 2026-03-01T15:00:00Z
+        let target_ts = std.time.parse_rfc3339("2026-03-01T15:00:00Z")?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: target_ts.ns })
+
+        // Configure HIBP API stub routes
+        http.ClientStubCtrl.on_get(
+            "/api/v3/subscription/status",
+            200u16,
+            r#"{"SubscriptionName":"Pro 1","Rpm":100,"IncludesStealerLogs":true}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v3/breachedaccount/alice%40example.com",
+            200u16,
+            r#"[{"Name":"Adobe","Title":"Adobe","Domain":"adobe.com","BreachDate":"2013-10-04","PwnCount":152445165,"Description":"In October 2013, <a href=\"https://adobe.com\">Adobe</a> leaked 153M records.","IsVerified":true,"DataClasses":["Email addresses","Passwords"]}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v3/pasteaccount/alice%40example.com",
+            200u16,
+            r#"[{"Source":"Pastebin","Id":"xyz123","Title":"Leak","Date":"2020-05-01T00:00:00Z","EmailCount":42}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v3/stealerlogsbyemail/alice%40example.com",
+            200u16,
+            r#"["example.org"]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v3/stealerlogsbyemail/bob%40example.com",
+            403u16,
+            r#"{"message":"Domain not verified"}"#,
+        )
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404u16 }))
+
+        let data_file = "/tmp/shared/hibp-data.json"
+        let cfg_file = "/tmp/local-config.json"
+
+        // 1. Configure API key and data-file, verify masked output
+        let (c1, out1, err1) = run_cli(cfg_file, data_file, "", ["config", "set", "api-key", "paid-key"])
+        assert c1 == EXIT_OK
+        assert err1.is_empty()
+        assert !out1.contains("paid-key")
+        assert out1.starts_with("Config file: $cfg_file\nSet api-key =")
+
+        let (c2, out2, _) = run_cli(cfg_file, data_file, "", ["config", "set", "data-file", data_file.clone()])
+        assert c2 == EXIT_OK
+        assert out2 == "Config file: $cfg_file\nSet data-file = $data_file\n"
+
+        // 2. Add people & multiple emails
+        let (c3, _, _) = run_cli(cfg_file, data_file, "", ["person", "add", "Alice", "alice@example.com"])
+        assert c3 == EXIT_OK
+        let (c4, _, _) = run_cli(cfg_file, data_file, "", ["email", "add", "Alice", "alice2@example.com"])
+        assert c4 == EXIT_OK
+        let (c5, _, _) = run_cli(cfg_file, data_file, "", ["person", "add", "Bob", "bob@example.com"])
+        assert c5 == EXIT_OK
+
+        // 3. First check discovers 3 items for Alice (breach, paste, stealer log) and 0 for Bob
+        let (c6, out6, _) = run_cli(cfg_file, data_file, "", ["check", "--format", "json", "--fail-on-findings"])
+        assert c6 == EXIT_FINDINGS
+        let rep = std.json.decode<hibp.report.Report>(out6)?
+        assert rep.total_findings == 3
+        assert rep.total_new == 3
+
+        let ids: Vec<str> = []
+        for p in rep.people {
+            for em in p.emails {
+                for it in em.findings {
+                    ids.push(it.finding.id.clone())
+                }
+            }
+        }
+        assert ids.len() == 3
+
+        // 4. Second check without ack still reports all 3 unacknowledged items (0 new)
+        let (c7, out7, _) = run_cli(cfg_file, data_file, "", ["check", "--format", "json"])
+        assert c7 == EXIT_OK
+        let rep2 = std.json.decode<hibp.report.Report>(out7)?
+        assert rep2.total_findings == 3
+        assert rep2.total_new == 0
+
+        // 5. Acknowledge one item by prefix with a note (flag after positional arg!)
+        let prefix = ids[0][0..5].clone()
+        let (c8, out8, _) = run_cli(cfg_file, data_file, "", ["ack", prefix, "--note", "Password changed"])
+        assert c8 == EXIT_OK
+        assert out8.contains("Acknowledged")
+
+        // 6. Report now shows 2 unacknowledged findings
+        let (c9, out9, _) = run_cli(cfg_file, data_file, "", ["report", "--format", "json"])
+        assert c9 == EXIT_OK
+        let rep3 = std.json.decode<hibp.report.Report>(out9)?
+        assert rep3.total_findings == 2
+
+        // 7. Interactive ack: 'y' on first remaining item, 'c' + note on second remaining item
+        let (c10, out10, _) = run_cli(cfg_file, data_file, "y\nc\nHandled stealer log\n", ["ack"])
+        assert c10 == EXIT_OK
+        assert out10.contains("Acknowledged 2 item(s)")
+
+        // 8. Quiet check (-q and --quiet) produces empty stdout & stderr and exit 0
+        let (c11, out11, err11) = run_cli(cfg_file, data_file, "", ["check", "-q", "--fail-on-findings"])
+        assert c11 == EXIT_OK && out11.is_empty() && err11.is_empty()
+        let (c12, out12, err12) = run_cli(cfg_file, data_file, "", ["check", "--quiet", "--fail-on-findings"])
+        assert c12 == EXIT_OK && out12.is_empty() && err12.is_empty()
+
+        // 9. Unack restores the Adobe breach, then interactive ack supports 'd' for full description
+        let (c13, _, _) = run_cli(cfg_file, data_file, "", ["unack", ids[0].clone()])
+        assert c13 == EXIT_OK
+        let (c14, out14, _) = run_cli(cfg_file, data_file, "", ["report", "--format", "json"])
+        assert c14 == EXIT_OK
+        let rep4 = std.json.decode<hibp.report.Report>(out14)?
+        assert rep4.total_findings == 1
+
+        // Quiet check with unacknowledged findings outputs report and empty stderr
+        let (c15, out15, err15) = run_cli(cfg_file, data_file, "", ["check", "-q"])
+        assert c15 == EXIT_OK
+        assert out15.contains("Adobe")
+        assert err15.is_empty()
+
+        // Press 'd' to inspect full description, then 'n' to skip
+        let (c16, out16, _) = run_cli(cfg_file, data_file, "d\nn\n", ["ack"])
+        assert c16 == EXIT_OK
+        assert out16.contains("Adobe leaked 153M records.")
+        assert out16.contains("Acknowledged 0 item(s)")
+
+        // Passing --details prints full description automatically before prompting
+        let (c17, out17, _) = run_cli(cfg_file, data_file, "y\n", ["ack", "--details"])
+        assert c17 == EXIT_OK
+        assert out17.contains("Adobe leaked 153M records.")
+        assert out17.contains("Acknowledged 1 item(s)")
+
+        // Verify status --subscription works
+        let (c18, out18, _) = run_cli(cfg_file, data_file, "", ["status", "--subscription"])
+        assert c18 == EXIT_OK
+        assert out18.contains("Pro 1")
+        assert out18.contains("100 RPM")
+    }
+}
+
+test "management commands, bulk ack, and signal interruption" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Signals.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        let target_ts = std.time.parse_rfc3339("2026-03-01T15:00:00Z")?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: target_ts.ns })
+
+        let data_file = "/tmp/shared/hibp-data.json"
+        let cfg_file = "/tmp/local-config.json"
+
+        // Config set/show/reveal/unset
+        let (c1, _, _) = run_cli(cfg_file, data_file, "", ["config", "set", "api-key", "secret-key-9999"])
+        assert c1 == EXIT_OK
+        let (c2, out2, _) = run_cli(cfg_file, data_file, "", ["config", "show"])
+        assert c2 == EXIT_OK
+        assert out2.contains("secr...9999")
+        let (c3, out3, _) = run_cli(cfg_file, data_file, "", ["config", "show", "--reveal"])
+        assert c3 == EXIT_OK
+        assert out3.contains("secret-key-9999")
+        let (c4, _, _) = run_cli(cfg_file, data_file, "", ["config", "unset", "api-key"])
+        assert c4 == EXIT_OK
+
+        // Person & email CRUD
+        let (c5, _, _) = run_cli(cfg_file, data_file, "", ["person", "add", "Alice", "alice@example.com"])
+        assert c5 == EXIT_OK
+        let (c6, out6, _) = run_cli(cfg_file, data_file, "", ["person", "list"])
+        assert c6 == EXIT_OK && out6.contains("Alice") && out6.contains("alice@example.com")
+        let (c7, _, _) = run_cli(cfg_file, data_file, "", ["person", "rename", "Alice", "Alicia"])
+        assert c7 == EXIT_OK
+        let (c8, out8, _) = run_cli(cfg_file, data_file, "", ["email", "list", "Alicia"])
+        assert c8 == EXIT_OK && out8.contains("Alicia") && out8.contains("never")
+
+        // Seed findings and test bulk ack by kind + report --acknowledged + compact
+        let d = hibp.store.load(data_file)?
+        let (_, _) = d.upsert_finding(hibp.store.Finding {
+            email: "alice@example.com",
+            kind: .Breach,
+            external_id: "Breach1",
+            breach: .Some(hibp.store.BreachDetails { name: "Breach1", title: "Breach One", is_verified: true }),
+        }, target_ts)
+        let (_, _) = d.upsert_finding(hibp.store.Finding {
+            email: "alice@example.com",
+            kind: .Paste,
+            external_id: "Pastebin:abc",
+            paste: .Some(hibp.store.PasteDetails { source: "Pastebin", id: "abc", title: "Dump" }),
+        }, target_ts)
+        d.save(data_file)?
+
+        let (c9, out9, _) = run_cli(cfg_file, data_file, "", ["ack", "--person", "Alicia", "--kind", "paste", "--note", "Reviewed"])
+        assert c9 == EXIT_OK && out9.contains("Done (1 newly acknowledged).")
+
+        let (c10, out10, _) = run_cli(cfg_file, data_file, "", ["report", "--acknowledged", "--compact"])
+        assert c10 == EXIT_OK && out10.contains("Pastebin:abc") && !out10.contains("Breach One")
+
+        // Remove person with --purge deletes orphaned findings
+        let (c11, _, _) = run_cli(cfg_file, data_file, "", ["person", "remove", "Alicia", "--purge"])
+        assert c11 == EXIT_OK
+        let d2 = hibp.store.load(data_file)?
+        assert d2.people.is_empty() && d2.findings.is_empty()
+    }
+}
+
+test "extract_global_flags handles inline and separated flags" {
+    let (g, rest) = extract_global_flags([
+        "--data=/tmp/d.json",
+        "check",
+        "--api-key", "k123",
+        "--no-color",
+        "--config=/tmp/c.json",
+        "--compact",
+    ])?
+    assert g.data_file == "/tmp/d.json"
+    assert g.api_key == "k123"
+    assert g.config_file == "/tmp/c.json"
+    assert g.no_color
+    assert rest.len() == 2
+    assert rest[0] == "check"
+    assert rest[1] == "--compact"
+}
