@@ -169,7 +169,7 @@ pub fn ApiError.is_unauthorized(e: ApiError) -> bool {
 }
 
 pub fn ApiError.is_stealer_logs_unavailable(e: ApiError) -> bool {
-    e is .StealerLogsUnavailable { .. }
+    e is .StealerLogsUnavailable
 }
 
 pub struct Client {
@@ -227,7 +227,7 @@ pub fn Client.subscription_status(mut c: Client) -> SubscriptionStatus
 {
     let (body, status) = c.do_get("/subscription/status", false)?
     if status != 200u16 {
-        fail ApiError.HttpStatus {
+        fail .HttpStatus {
             status,
             endpoint: "/subscription/status",
             message: extract_error_message(body.view_of()),
@@ -236,7 +236,7 @@ pub fn Client.subscription_status(mut c: Client) -> SubscriptionStatus
     let raw = try {
         std.json.decode_bytes<RawSubscriptionStatus>(body.view_of())?
     } catch {
-        e => fail ApiError.Decode { context: "subscription status", message: e.format() }
+        e => fail .Decode { context: "subscription status", message: e.format() }
     }
     SubscriptionStatus {
         subscription_name: raw.subscription_name ?? "",
@@ -258,7 +258,7 @@ pub fn Client.breaches_for_account(mut c: Client, email: str) -> Vec<Breach>
         return []
     }
     if status != 200u16 {
-        fail ApiError.HttpStatus {
+        fail .HttpStatus {
             status,
             endpoint: "/breachedaccount",
             message: extract_error_message(body.view_of()),
@@ -267,7 +267,7 @@ pub fn Client.breaches_for_account(mut c: Client, email: str) -> Vec<Breach>
     let raw_list = try {
         std.json.decode_bytes<Vec<RawBreach>>(body.view_of())?
     } catch {
-        e => fail ApiError.Decode { context: "breaches for $email", message: e.format() }
+        e => fail .Decode { context: "breaches for $email", message: e.format() }
     }
     let out: Vec<Breach> = []
     for r in move raw_list {
@@ -305,7 +305,7 @@ pub fn Client.pastes_for_account(mut c: Client, email: str) -> Vec<Paste>
         return []
     }
     if status != 200u16 {
-        fail ApiError.HttpStatus {
+        fail .HttpStatus {
             status,
             endpoint: "/pasteaccount",
             message: extract_error_message(body.view_of()),
@@ -314,7 +314,7 @@ pub fn Client.pastes_for_account(mut c: Client, email: str) -> Vec<Paste>
     let raw_list = try {
         std.json.decode_bytes<Vec<RawPaste>>(body.view_of())?
     } catch {
-        e => fail ApiError.Decode { context: "pastes for $email", message: e.format() }
+        e => fail .Decode { context: "pastes for $email", message: e.format() }
     }
     let out: Vec<Paste> = []
     for r in move raw_list {
@@ -339,10 +339,10 @@ pub fn Client.stealer_logs_for_email(mut c: Client, email: str) -> Vec<str>
         return []
     }
     if status == 401u16 || status == 403u16 {
-        fail ApiError.StealerLogsUnavailable { detail: extract_error_message(body.view_of()) }
+        fail .StealerLogsUnavailable { detail: extract_error_message(body.view_of()) }
     }
     if status != 200u16 {
-        fail ApiError.HttpStatus {
+        fail .HttpStatus {
             status,
             endpoint: "/stealerlogsbyemail",
             message: extract_error_message(body.view_of()),
@@ -351,7 +351,7 @@ pub fn Client.stealer_logs_for_email(mut c: Client, email: str) -> Vec<str>
     try {
         std.json.decode_bytes<Vec<str>>(body.view_of())?
     } catch {
-        e => fail ApiError.Decode { context: "stealer logs for $email", message: e.format() }
+        e => fail .Decode { context: "stealer logs for $email", message: e.format() }
     }
 }
 
@@ -401,7 +401,7 @@ priv fn Client.do_get(
                 .with_timeout(http.ClientTimeout { total_ms: 30_000 })
                 .with_max_response_bytes(MAX_RESPONSE_BYTES)
         } catch {
-            e => fail ApiError.Transport { endpoint: path.clone(), message: "build request: $e" }
+            e => fail .Transport { endpoint: path.clone(), message: "build request: $e" }
         }
 
         if rate_limited {
@@ -412,14 +412,14 @@ priv fn Client.do_get(
         let resp = try {
             http.Client.execute(req)?
         } catch {
-            e => fail ApiError.Transport { endpoint: path.clone(), message: e.describe() }
+            e => fail .Transport { endpoint: path.clone(), message: e.describe() }
         }
 
         if resp.status == 429u16 {
             retries_429 += 1
             if retries_429 > MAX_RETRIES_429 {
                 let detail = extract_error_message(resp.body.view_of())
-                fail ApiError.HttpStatus {
+                fail .HttpStatus {
                     status: resp.status,
                     endpoint: path.clone(),
                     message: "rate limit exceeded after retries: $detail",
@@ -443,7 +443,7 @@ priv fn Client.do_get(
         return (move resp.body, resp.status)
     }
 
-    fail ApiError.Transport { endpoint: path.clone(), message: "unreachable" }
+    fail .Transport { endpoint: path.clone(), message: "unreachable" }
 }
 
 pub fn parse_retry_after_ms(hdr: str) -> u64 needs { std.sys.Clock } {

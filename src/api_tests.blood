@@ -97,7 +97,7 @@ test "client endpoints, headers, query params, and 429 retry" {
             403u16,
             r#"{"message":"Domain not verified"}"#,
         )
-        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404u16 }))
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 404u16 }))
 
         let client = Client.new("test-key")
             .with_base_url("https://hibp.test")
